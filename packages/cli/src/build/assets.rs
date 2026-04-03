@@ -33,11 +33,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::opt::AssetManifest;
 use crate::Result;
 use anyhow::{bail, Context};
 use const_serialize::{deserialize_const, serialize_const, ConstVec};
-use manganis::{AssetOptions, AssetVariant, BundledAsset, ImageFormat, ImageSize};
+use manganis::BundledAsset;
 use manganis_core::{AndroidArtifactMetadata, SwiftPackageMetadata, SymbolData};
 use object::{File, Object, ObjectSection, ObjectSymbol, ReadCache, ReadRef, Section, Symbol};
 use pdb::FallibleIterator;
@@ -58,8 +57,6 @@ fn manganis_symbols<'a, 'b, R: ReadRef<'a>>(
 
 #[derive(Copy, Clone)]
 enum ManganisVersion {
-    /// The legacy version of the manganis format published with 0.7.0 and 0.7.1
-    Legacy,
     /// The new version of the manganis format 0.7.2 onward
     /// This now includes both assets (old BundledAsset format) and permissions (SymbolData format)
     New,
@@ -68,9 +65,6 @@ enum ManganisVersion {
 impl ManganisVersion {
     fn size(&self) -> usize {
         match self {
-            ManganisVersion::Legacy => {
-                <manganis_core_07::BundledAsset as const_serialize_07::SerializeConst>::MEMORY_LAYOUT.size()
-            }
             // For new format, we use a larger buffer size to accommodate variable-length CBOR
             // The actual size will be determined by CBOR deserialization
             ManganisVersion::New => 4096,
@@ -84,16 +78,6 @@ impl ManganisVersion {
     /// 2. BundledAsset (old asset format) - for backward compatibility
     fn deserialize(&self, data: &[u8]) -> Option<SymbolDataOrAsset> {
         match self {
-            ManganisVersion::Legacy => {
-                let buffer = const_serialize_07::ConstReadBuffer::new(data);
-
-                let (_, legacy_asset) =
-                    const_serialize_07::deserialize_const!(manganis_core_07::BundledAsset, buffer)?;
-
-                Some(SymbolDataOrAsset::Asset(legacy_asset_to_modern_asset(
-                    &legacy_asset,
-                )))
-            }
             ManganisVersion::New => {
                 // First try SymbolData (new format with enum variant)
                 // const-serialize deserialization returns (remaining_bytes, value)
@@ -160,14 +144,6 @@ impl ManganisVersion {
 
     fn serialize_asset(&self, asset: &BundledAsset) -> Vec<u8> {
         match self {
-            ManganisVersion::Legacy => {
-                let legacy_asset = modern_asset_to_legacy_asset(asset);
-                let buffer = const_serialize_07::serialize_const(
-                    &legacy_asset,
-                    const_serialize_07::ConstVec::new(),
-                );
-                buffer.as_ref().to_vec()
-            }
             ManganisVersion::New => {
                 // New format: serialize as BundledAsset directly (backward compatible)
                 // Pad to 4096 bytes to match the linker output size
@@ -183,7 +159,6 @@ impl ManganisVersion {
 
     fn serialize_symbol_data(&self, data: &SymbolData) -> Option<Vec<u8>> {
         match self {
-            ManganisVersion::Legacy => None,
             ManganisVersion::New => {
                 let buffer = serialize_const(data, ConstVec::new());
                 let mut bytes = buffer.as_ref().to_vec();
@@ -236,126 +211,8 @@ enum AssetRepresentation {
     SymbolData,
 }
 
-fn legacy_asset_to_modern_asset(
-    legacy_asset: &manganis_core_07::BundledAsset,
-) -> manganis_core::BundledAsset {
-    let bundled_path = legacy_asset.bundled_path();
-    let absolute_path = legacy_asset.absolute_source_path();
-    let legacy_options = legacy_asset.options();
-    let add_hash = legacy_options.hash_suffix();
-    let options = match legacy_options.variant() {
-        manganis_core_07::AssetVariant::Image(image) => {
-            let format = match image.format() {
-                manganis_core_07::ImageFormat::Png => ImageFormat::Png,
-                manganis_core_07::ImageFormat::Jpg => ImageFormat::Jpg,
-                manganis_core_07::ImageFormat::Webp => ImageFormat::Webp,
-                manganis_core_07::ImageFormat::Avif => ImageFormat::Avif,
-                manganis_core_07::ImageFormat::Unknown => ImageFormat::Unknown,
-            };
-            let size = match image.size() {
-                manganis_core_07::ImageSize::Automatic => ImageSize::Automatic,
-                manganis_core_07::ImageSize::Manual { width, height } => {
-                    ImageSize::Manual { width, height }
-                }
-            };
-            let preload = image.preloaded();
-
-            AssetOptions::image()
-                .with_format(format)
-                .with_size(size)
-                .with_preload(preload)
-                .with_hash_suffix(add_hash)
-                .into_asset_options()
-        }
-        manganis_core_07::AssetVariant::Folder(_) => AssetOptions::folder()
-            .with_hash_suffix(add_hash)
-            .into_asset_options(),
-        manganis_core_07::AssetVariant::Css(css) => AssetOptions::css()
-            .with_hash_suffix(add_hash)
-            .with_minify(css.minified())
-            .with_preload(css.preloaded())
-            .with_static_head(css.static_head())
-            .into_asset_options(),
-        manganis_core_07::AssetVariant::CssModule(css_module) => AssetOptions::css_module()
-            .with_hash_suffix(add_hash)
-            .with_minify(css_module.minified())
-            .with_preload(css_module.preloaded())
-            .into_asset_options(),
-        manganis_core_07::AssetVariant::Js(js) => AssetOptions::js()
-            .with_hash_suffix(add_hash)
-            .with_minify(js.minified())
-            .with_preload(js.preloaded())
-            .with_static_head(js.static_head())
-            .into_asset_options(),
-        _ => AssetOptions::builder()
-            .with_hash_suffix(add_hash)
-            .into_asset_options(),
-    };
-
-    BundledAsset::new(absolute_path, bundled_path, options)
-}
-
-fn modern_asset_to_legacy_asset(modern_asset: &BundledAsset) -> manganis_core_07::BundledAsset {
-    let bundled_path = modern_asset.bundled_path();
-    let absolute_path = modern_asset.absolute_source_path();
-    let legacy_options = modern_asset.options();
-    let add_hash = legacy_options.hash_suffix();
-    let options = match legacy_options.variant() {
-        AssetVariant::Image(image) => {
-            let format = match image.format() {
-                ImageFormat::Png => manganis_core_07::ImageFormat::Png,
-                ImageFormat::Jpg => manganis_core_07::ImageFormat::Jpg,
-                ImageFormat::Webp => manganis_core_07::ImageFormat::Webp,
-                ImageFormat::Avif => manganis_core_07::ImageFormat::Avif,
-                ImageFormat::Unknown => manganis_core_07::ImageFormat::Unknown,
-            };
-            let size = match image.size() {
-                ImageSize::Automatic => manganis_core_07::ImageSize::Automatic,
-                ImageSize::Manual { width, height } => {
-                    manganis_core_07::ImageSize::Manual { width, height }
-                }
-            };
-            let preload = image.preloaded();
-
-            manganis_core_07::AssetOptions::image()
-                .with_format(format)
-                .with_size(size)
-                .with_preload(preload)
-                .with_hash_suffix(add_hash)
-                .into_asset_options()
-        }
-        AssetVariant::Folder(_) => manganis_core_07::AssetOptions::folder()
-            .with_hash_suffix(add_hash)
-            .into_asset_options(),
-        AssetVariant::Css(css) => manganis_core_07::AssetOptions::css()
-            .with_hash_suffix(add_hash)
-            .with_minify(css.minified())
-            .with_preload(css.preloaded())
-            .with_static_head(css.static_head())
-            .into_asset_options(),
-        AssetVariant::CssModule(css_module) => manganis_core_07::AssetOptions::css_module()
-            .with_hash_suffix(add_hash)
-            .with_minify(css_module.minified())
-            .with_preload(css_module.preloaded())
-            .into_asset_options(),
-        AssetVariant::Js(js) => manganis_core_07::AssetOptions::js()
-            .with_hash_suffix(add_hash)
-            .with_minify(js.minified())
-            .with_preload(js.preloaded())
-            .with_static_head(js.static_head())
-            .into_asset_options(),
-        _ => manganis_core_07::AssetOptions::builder()
-            .with_hash_suffix(add_hash)
-            .into_asset_options(),
-    };
-
-    manganis_core_07::BundledAsset::new(absolute_path, bundled_path, options)
-}
-
 fn looks_like_manganis_symbol(name: &str) -> Option<ManganisVersion> {
-    if name.contains("__MANGANIS__") {
-        Some(ManganisVersion::Legacy)
-    } else if name.contains("__ASSETS__") {
+    if name.contains("__ASSETS__") {
         Some(ManganisVersion::New)
     } else {
         None
@@ -883,19 +740,6 @@ pub(crate) async fn extract_symbols_from_file(
         android_artifacts,
         swift_packages,
     })
-}
-
-/// Find all assets in the given file, hash them, and write them back to the file.
-/// Then return an `AssetManifest` containing all the assets found in the file.
-///
-/// This is a convenience function that extracts symbols and returns only assets.
-pub(crate) async fn extract_assets_from_file(path: impl AsRef<Path>) -> Result<AssetManifest> {
-    let result = extract_symbols_from_file(path).await?;
-    let mut manifest = AssetManifest::default();
-    for asset in result.assets {
-        manifest.insert_asset(asset);
-    }
-    Ok(manifest)
 }
 
 /// Try to open a file for writing, retrying if the file is already open by another process.

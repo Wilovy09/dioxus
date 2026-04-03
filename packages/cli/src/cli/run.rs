@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     serve::{AppServer, ServeUpdate, WebServer},
-    BuilderUpdate, BundleFormat, Result,
+    BuilderUpdate, Result,
 };
 use anyhow::bail;
 use dioxus_dx_wire_format::BuildStage;
@@ -63,14 +63,6 @@ impl RunArgs {
                                         "Failed to open app: {e}"
                                     );
                                 });
-
-                            if bundle_format == BundleFormat::Web {
-                                tracing::info!(
-                                    "Serving app at http://{}:{}",
-                                    builder.devserver_bind_ip,
-                                    builder.devserver_port
-                                );
-                            }
                         }
                         BuilderUpdate::Progress { stage } => match stage {
                             BuildStage::Initializing => {

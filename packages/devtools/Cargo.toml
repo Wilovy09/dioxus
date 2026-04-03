@@ -10,23 +10,14 @@ description = "Hot reloading utilities for Dioxus"
 keywords = ["dom", "ui", "gui", "react", "hot-reloading"]
 
 [dependencies]
-dioxus-signals = { workspace = true }
-dioxus-core = { workspace = true, features = ["serialize"] }
-dioxus-devtools-types = { workspace = true }
 dioxus-cli-config = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 subsecond = { workspace = true }
-thiserror = { workspace = true }
+subsecond-types = { workspace = true }
 
 futures-util = { workspace = true, features = ["sink", "async-await-macro"], optional = true }
 futures-channel = { workspace = true, optional = true }
-
-# hot reloading serve
-tracing = { workspace = true }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tungstenite = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }

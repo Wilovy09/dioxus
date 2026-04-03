@@ -1,65 +1,66 @@
-use dioxus_core::internal::HotReloadedTemplate;
-use dioxus_core::{ScopeId, VirtualDom};
-use dioxus_signals::{GlobalKey, Signal, WritableExt};
+use std::path::PathBuf;
 
-pub use dioxus_devtools_types::*;
+use serde::{Deserialize, Serialize};
+use subsecond_types::JumpTable;
+
 pub use subsecond;
-use subsecond::PatchError;
 
-/// Applies template and literal changes to the VirtualDom
-///
-/// Assets need to be handled by the renderer.
-pub fn apply_changes(dom: &VirtualDom, msg: &HotReloadMsg) {
-    try_apply_changes(dom, msg).unwrap()
+/// A message the hot reloading server sends to the client
+#[non_exhaustive]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub enum DevserverMsg {
+    /// Attempt a hotreload
+    /// This includes all the templates/literals/assets/binary patches that have changed in one shot
+    HotReload(HotReloadMsg),
+
+    /// Starting a hotpatch
+    HotPatchStart,
+
+    /// The devserver is starting a full rebuild.
+    FullReloadStart,
+
+    /// The full reload failed.
+    FullReloadFailed,
+
+    /// The app should reload completely if it can
+    FullReloadCommand,
+
+    /// The program is shutting down completely - maybe toss up a splash screen or something?
+    Shutdown,
 }
 
-/// Applies template and literal changes to the VirtualDom, but doesn't panic if patching fails.
+/// A message the client sends from the frontend to the devserver
 ///
-/// Assets need to be handled by the renderer.
-pub fn try_apply_changes(dom: &VirtualDom, msg: &HotReloadMsg) -> Result<(), PatchError> {
-    dom.runtime().in_scope(ScopeId::ROOT, || {
-        // 1. Update signals...
-        let ctx = dioxus_signals::get_global_context();
-        for template in &msg.templates {
-            let value = template.template.clone();
-            let key = GlobalKey::File {
-                file: template.key.file.as_str(),
-                line: template.key.line as _,
-                column: template.key.column as _,
-                index: template.key.index as _,
-            };
-            if let Some(mut signal) = ctx.get_signal_with_key(key.clone()) {
-                signal.set(Some(value));
-            }
-        }
+/// This is used to communicate with the devserver
+#[non_exhaustive]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub enum ClientMsg {
+    Log {
+        level: String,
+        messages: Vec<String>,
+    },
+}
 
-        // 2. Attempt to hotpatch
-        if let Some(jump_table) = msg.jump_table.as_ref().cloned() {
-            if msg.for_build_id == Some(dioxus_cli_config::build_id()) {
-                let our_pid = if cfg!(target_family = "wasm") {
-                    None
-                } else {
-                    Some(std::process::id())
-                };
+#[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
+pub struct HotReloadMsg {
+    pub assets: Vec<PathBuf>,
+    pub ms_elapsed: u64,
+    pub jump_table: Option<JumpTable>,
+    pub for_build_id: Option<u64>,
+    pub for_pid: Option<u32>,
+}
 
-                if msg.for_pid == our_pid {
-                    unsafe { subsecond::apply_patch(jump_table) }?;
-                    dom.runtime().force_all_dirty();
-                    ctx.clear::<Signal<Option<HotReloadedTemplate>>>();
-                }
-            }
-        }
-
-        Ok(())
-    })
+impl HotReloadMsg {
+    pub fn is_empty(&self) -> bool {
+        self.assets.is_empty() && self.jump_table.is_none()
+    }
 }
 
 /// Connect to the devserver and handle its messages with a callback.
 ///
 /// This doesn't use any form of security or protocol, so it's not safe to expose to the internet.
-#[cfg(not(target_family = "wasm"))]
 pub fn connect(callback: impl FnMut(DevserverMsg) + Send + 'static) {
-    let Some(endpoint) = dioxus_cli_config::devserver_ws_endpoint() else {
+    let Ok(endpoint) = std::env::var("FREYA_DEVSERVER_IP") else {
         return;
     };
 
@@ -72,7 +73,6 @@ pub fn connect(callback: impl FnMut(DevserverMsg) + Send + 'static) {
 /// This is intended to be used by non-dioxus projects that want to use hotpatching.
 ///
 /// To handle the full devserver protocol, use `connect` instead.
-#[cfg(not(target_family = "wasm"))]
 pub fn connect_subsecond() {
     connect(|msg| {
         if let DevserverMsg::HotReload(hot_reload_msg) = msg {
@@ -85,26 +85,48 @@ pub fn connect_subsecond() {
     });
 }
 
-#[cfg(not(target_family = "wasm"))]
 pub fn connect_at(endpoint: String, mut callback: impl FnMut(DevserverMsg) + Send + 'static) {
     std::thread::spawn(move || {
-        let uri = format!(
-            "{endpoint}?aslr_reference={}&build_id={}&pid={}",
-            subsecond::aslr_reference(),
-            dioxus_cli_config::build_id(),
-            std::process::id()
-        );
+        use std::io::{Read, Write};
 
-        let (mut websocket, _req) = match tungstenite::connect(uri) {
-            Ok((websocket, req)) => (websocket, req),
+        let mut stream = match std::net::TcpStream::connect(format!(
+            "{}:{}",
+            endpoint,
+            std::env::var("FREYA_DEVSERVER_PORT").unwrap_or_else(|_| "8080".into())
+        )) {
+            Ok(s) => s,
             Err(_) => return,
         };
 
-        while let Ok(msg) = websocket.read() {
-            if let tungstenite::Message::Text(text) = msg {
-                if let Ok(msg) = serde_json::from_str(&text) {
-                    callback(msg);
-                }
+        // Send handshake with connection metadata as a length-prefixed JSON message.
+        let handshake = serde_json::json!({
+            "aslr_reference": subsecond::aslr_reference(),
+            "build_id": std::env::var("FREYA_BUILD_ID")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0),
+            "pid": std::process::id(),
+        });
+        if let Ok(bytes) = serde_json::to_vec(&handshake) {
+            let len = bytes.len() as u32;
+            if stream.write_all(&len.to_be_bytes()).is_err() || stream.write_all(&bytes).is_err() {
+                return;
+            }
+        }
+
+        // Read length-prefixed JSON messages from the server.
+        loop {
+            let mut len_buf = [0u8; 4];
+            if stream.read_exact(&mut len_buf).is_err() {
+                break;
+            }
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut buf = vec![0u8; len];
+            if stream.read_exact(&mut buf).is_err() {
+                break;
+            }
+            if let Ok(msg) = serde_json::from_slice(&buf) {
+                callback(msg);
             }
         }
     });
@@ -139,7 +161,6 @@ pub fn connect_at(endpoint: String, mut callback: impl FnMut(DevserverMsg) + Sen
 /// }
 /// ```
 #[cfg(feature = "serve")]
-#[cfg(not(target_family = "wasm"))]
 pub async fn serve_subsecond<O, F>(mut callback: impl FnMut() -> F)
 where
     F: std::future::Future<Output = O> + 'static,

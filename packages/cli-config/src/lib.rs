@@ -56,21 +56,21 @@ use std::{
     path::PathBuf,
 };
 
-pub const CLI_ENABLED_ENV: &str = "DIOXUS_CLI_ENABLED";
-pub const SERVER_IP_ENV: &str = "IP";
-pub const SERVER_PORT_ENV: &str = "PORT";
-pub const DEVSERVER_IP_ENV: &str = "DIOXUS_DEVSERVER_IP";
-pub const DEVSERVER_PORT_ENV: &str = "DIOXUS_DEVSERVER_PORT";
-pub const ALWAYS_ON_TOP_ENV: &str = "DIOXUS_ALWAYS_ON_TOP";
-pub const ASSET_ROOT_ENV: &str = "DIOXUS_ASSET_ROOT";
-pub const APP_TITLE_ENV: &str = "DIOXUS_APP_TITLE";
-pub const PRODUCT_NAME_ENV: &str = "DIOXUS_PRODUCT_NAME";
+pub const CLI_ENABLED_ENV: &str = "FREYA_CLI_ENABLED";
+pub const SERVER_IP_ENV: &str = "FREYA_HOTRELOAD_ADDRESS";
+pub const SERVER_PORT_ENV: &str = "FREYA_HOTRELOAD_PORT";
+pub const DEVSERVER_IP_ENV: &str = "FREYA_DEVSERVER_IP";
+pub const DEVSERVER_PORT_ENV: &str = "FREYA_DEVSERVER_PORT";
+pub const ALWAYS_ON_TOP_ENV: &str = "FREYA_ALWAYS_ON_TOP";
+pub const ASSET_ROOT_ENV: &str = "FREYA_ASSET_ROOT";
+pub const APP_TITLE_ENV: &str = "FREYA_APP_TITLE";
+pub const PRODUCT_NAME_ENV: &str = "FREYA_PRODUCT_NAME";
 
 #[deprecated(since = "0.6.0", note = "The CLI currently does not set this.")]
 #[doc(hidden)]
-pub const OUT_DIR: &str = "DIOXUS_OUT_DIR";
-pub const SESSION_CACHE_DIR: &str = "DIOXUS_SESSION_CACHE_DIR";
-pub const BUILD_ID: &str = "DIOXUS_BUILD_ID";
+pub const OUT_DIR: &str = "FREYA_OUT_DIR";
+pub const SESSION_CACHE_DIR: &str = "FREYA_SESSION_CACHE_DIR";
+pub const BUILD_ID: &str = "FREYA_BUILD_ID";
 
 /// Reads an environment variable at runtime in debug mode or at compile time in
 /// release mode. When bundling in release mode, we will not be running under the
@@ -191,7 +191,7 @@ pub fn fullstack_address_or_localhost() -> SocketAddr {
 ///
 /// This is used to set the title of the desktop window if the app itself doesn't set it.
 pub fn app_title() -> Option<String> {
-    read_env_config!("DIOXUS_APP_TITLE")
+    read_env_config!("FREYA_APP_TITLE")
 }
 
 /// Check if the application should forced to "float" on top of other windows.
@@ -232,7 +232,7 @@ pub fn base_path() -> Option<String> {
         return web_base_path();
     }
 
-    read_env_config!("DIOXUS_ASSET_ROOT")
+    read_env_config!("FREYA_ASSET_ROOT")
 }
 
 #[cfg(feature = "web")]
@@ -267,7 +267,7 @@ pub fn web_base_path() -> Option<String> {
     // In release mode, we get the base path from the environment variable
     #[cfg(not(debug_assertions))]
     {
-        option_env!("DIOXUS_ASSET_ROOT").map(ToString::to_string)
+        option_env!("FREYA_ASSET_ROOT").map(ToString::to_string)
     }
 }
 
@@ -332,5 +332,5 @@ pub fn build_id() -> u64 {
 
 /// The product name of the bundled application.
 pub fn product_name() -> Option<String> {
-    read_env_config!("DIOXUS_PRODUCT_NAME")
+    read_env_config!("FREYA_PRODUCT_NAME")
 }

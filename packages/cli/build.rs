@@ -1,23 +1,23 @@
 use std::process::Command;
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=DIOXUS_CLI_GIT_SHA");
-    println!("cargo:rerun-if-env-changed=DIOXUS_CLI_GIT_SHA_SHORT");
+    println!("cargo:rerun-if-env-changed=FREYA_CLI_GIT_SHA");
+    println!("cargo:rerun-if-env-changed=FREYA_CLI_GIT_SHA_SHORT");
     println!("cargo:rerun-if-changed=.git/HEAD");
     println!("cargo:rerun-if-changed=.git/refs");
 
-    let full_hash = std::env::var("DIOXUS_CLI_GIT_SHA")
+    let full_hash = std::env::var("FREYA_CLI_GIT_SHA")
         .ok()
         .or_else(resolve_git_commit_hash);
 
     if let Some(full_hash) = full_hash {
-        println!("cargo:rustc-env=DIOXUS_CLI_GIT_SHA={full_hash}");
+        println!("cargo:rustc-env=FREYA_CLI_GIT_SHA={full_hash}");
 
-        let short_hash = std::env::var("DIOXUS_CLI_GIT_SHA_SHORT")
+        let short_hash = std::env::var("FREYA_CLI_GIT_SHA_SHORT")
             .ok()
             .unwrap_or_else(|| full_hash.chars().take(7).collect());
 
-        println!("cargo:rustc-env=DIOXUS_CLI_GIT_SHA_SHORT={short_hash}");
+        println!("cargo:rustc-env=FREYA_CLI_GIT_SHA_SHORT={short_hash}");
     }
 }
 

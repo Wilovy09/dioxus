@@ -265,14 +265,6 @@
 //! ```
 //! dog-app/
 //!   build/
-//!       web/
-//!         server.exe
-//!         assets/
-//!           some-secret-asset.txt (a server-side asset)
-//!         public/
-//!           index.html
-//!           assets/
-//!             logo.png
 //!       desktop/
 //!          App.app
 //!          App.appimage
@@ -324,24 +316,22 @@ use crate::opt::{process_file_to, AssetManifest};
 use crate::{
     AndroidTools, AppManifest, BuildContext, BuildId, BundleFormat, DioxusConfig, Error,
     LinkAction, LinkerFlavor, ObjectCache, Platform, Renderer, Result, RustcArgs, TargetArgs,
-    TraceSrc, WasmBindgen, WasmOptConfig, Workspace, DX_RUSTC_WRAPPER_ENV_VAR,
+    TraceSrc, Workspace, DX_RUSTC_WRAPPER_ENV_VAR,
 };
 use anyhow::{bail, Context};
 use cargo_metadata::diagnostic::Diagnostic;
 use cargo_toml::{Profile, Profiles, StripSetting};
 use depinfo::RustcDepInfo;
-use dioxus_cli_config::{format_base_path_meta_element, PRODUCT_NAME_ENV};
-use dioxus_cli_config::{APP_TITLE_ENV, ASSET_ROOT_ENV};
+use dioxus_cli_config::PRODUCT_NAME_ENV;
 use itertools::Itertools;
 use krates::{cm::TargetKind, NodeId};
-use manganis::{AssetOptions, BundledAsset, SwiftPackageMetadata};
-use manganis_core::{AndroidArtifactMetadata, AssetVariant};
+use manganis::SwiftPackageMetadata;
+use manganis_core::AndroidArtifactMetadata;
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, ffi::OsString};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    io::Write,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -664,23 +654,6 @@ impl BuildRequest {
                     }
                 })
                 .or_else(|| {
-                    // If multiple renderers are enabled, pick the first non-server one
-                    if enabled_renderers.len() == 2
-                        && enabled_renderers
-                            .iter()
-                            .any(|f| matches!(f.0, Renderer::Server))
-                    {
-                        return Some(
-                            enabled_renderers
-                                .iter()
-                                .find(|f| !matches!(f.0, Renderer::Server))
-                                .cloned()
-                                .unwrap(),
-                        );
-                    }
-                    None
-                })
-                .or_else(|| {
                     // Pick the first non-server feature in the cargo.toml
                     let non_server_features = known_features_as_renderers
                         .iter()
@@ -700,7 +673,7 @@ impl BuildRequest {
                             "Could not autodetect mobile platform. Use --ios or --android instead."
                         );
                     }
-                    Renderer::Webview | Renderer::Native => {
+                    Renderer::Native => {
                         if cfg!(target_os = "macos") {
                             platform = Platform::MacOS;
                         } else if cfg!(target_os = "linux") {
@@ -709,9 +682,6 @@ impl BuildRequest {
                             platform = Platform::Windows;
                         }
                     }
-                    Renderer::Server => platform = Platform::Server,
-                    Renderer::Liveview => platform = Platform::Liveview,
-                    Renderer::Web => platform = Platform::Web,
                 }
                 renderer = renderer.or(Some(direct));
             }
@@ -722,19 +692,11 @@ impl BuildRequest {
         match platform {
             Platform::Unknown => {}
 
-            Platform::Web => {
-                if main_package.features.contains_key("web") && renderer.is_none() {
-                    features.push("web".into());
-                }
-                renderer = renderer.or(Some(Renderer::Web));
-                bundle_format = bundle_format.or(Some(BundleFormat::Web));
-                triple = triple.or(Some("wasm32-unknown-unknown".parse()?));
-            }
             Platform::MacOS => {
                 if main_package.features.contains_key("desktop") && renderer.is_none() {
                     features.push("desktop".into());
                 }
-                renderer = renderer.or(Some(Renderer::Webview));
+                renderer = renderer.or(Some(Renderer::Native));
                 bundle_format = bundle_format.or(Some(BundleFormat::MacOS));
                 triple = triple.or(Some(Triple::host()));
             }
@@ -742,7 +704,7 @@ impl BuildRequest {
                 if main_package.features.contains_key("desktop") && renderer.is_none() {
                     features.push("desktop".into());
                 }
-                renderer = renderer.or(Some(Renderer::Webview));
+                renderer = renderer.or(Some(Renderer::Native));
                 bundle_format = bundle_format.or(Some(BundleFormat::Windows));
                 triple = triple.or(Some(Triple::host()));
             }
@@ -750,7 +712,7 @@ impl BuildRequest {
                 if main_package.features.contains_key("desktop") && renderer.is_none() {
                     features.push("desktop".into());
                 }
-                renderer = renderer.or(Some(Renderer::Webview));
+                renderer = renderer.or(Some(Renderer::Native));
                 bundle_format = bundle_format.or(Some(BundleFormat::Linux));
                 triple = triple.or(Some(Triple::host()));
             }
@@ -758,7 +720,7 @@ impl BuildRequest {
                 if main_package.features.contains_key("mobile") && renderer.is_none() {
                     features.push("mobile".into());
                 }
-                renderer = renderer.or(Some(Renderer::Webview));
+                renderer = renderer.or(Some(Renderer::Native));
                 bundle_format = bundle_format.or(Some(BundleFormat::Ios));
                 match device.is_some() {
                     // If targeting device, we want to build for the device which is always aarch64
@@ -778,7 +740,7 @@ impl BuildRequest {
                     features.push("mobile".into());
                 }
 
-                renderer = renderer.or(Some(Renderer::Webview));
+                renderer = renderer.or(Some(Renderer::Native));
                 bundle_format = bundle_format.or(Some(BundleFormat::Android));
 
                 // maybe probe adb?
@@ -801,22 +763,6 @@ impl BuildRequest {
                         }
                     }));
                 }
-            }
-            Platform::Server => {
-                if main_package.features.contains_key("server") && renderer.is_none() {
-                    features.push("server".into());
-                }
-                renderer = renderer.or(Some(Renderer::Server));
-                bundle_format = bundle_format.or(Some(BundleFormat::Server));
-                triple = triple.or(Some(Triple::host()));
-            }
-            Platform::Liveview => {
-                if main_package.features.contains_key("liveview") && renderer.is_none() {
-                    features.push("liveview".into());
-                }
-                renderer = renderer.or(Some(Renderer::Liveview));
-                bundle_format = bundle_format.or(Some(BundleFormat::Server));
-                triple = triple.or(Some(Triple::host()));
             }
         }
 
@@ -953,14 +899,6 @@ impl BuildRequest {
             }
         }
 
-        // automatically set the getrandom backend for web builds if the user requested it
-        if matches!(bundle, BundleFormat::Web) && args.wasm_js_cfg {
-            rustflags.flags.extend(
-                cargo_config2::Flags::from_space_separated(r#"--cfg getrandom_backend="wasm_js""#)
-                    .flags,
-            );
-        }
-
         // If no custom linker is set, then android falls back to us as the linker
         if custom_linker.is_none() && bundle == BundleFormat::Android {
             let min_sdk_version = config.application.android_min_sdk_version.unwrap_or(28);
@@ -1069,19 +1007,6 @@ impl BuildRequest {
             return Ok(());
         }
 
-        // Run the tailwind build before bundling anything else
-        _ = crate::TailwindCli::run_once(
-            self.package_manifest_dir(),
-            self.config.application.tailwind_input.clone(),
-            self.config.application.tailwind_output.clone(),
-        )
-        .await;
-
-        // We want to copy over the prebuilt OpenSSL binaries to ~/.dx/prebuilt/openssl-<version>
-        if self.bundle == BundleFormat::Android {
-            AndroidTools::unpack_prebuilt_openssl()?;
-        }
-
         Ok(())
     }
 
@@ -1126,69 +1051,6 @@ impl BuildRequest {
                 self.write_metadata()
                     .await
                     .context("Failed to write metadata")?;
-
-                // Install prebuilt Android plugin artifacts (AARs + Gradle deps)
-                if self.bundle == BundleFormat::Android && !artifacts.android_artifacts.is_empty() {
-                    let names: Vec<_> = artifacts
-                        .android_artifacts
-                        .iter()
-                        .map(|a| a.plugin_name.as_str().to_string())
-                        .collect();
-                    ctx.status_compiling_native_plugins(format!(
-                        "Kotlin build: {}",
-                        names.join(", ")
-                    ));
-                    self.install_android_artifacts(&artifacts.android_artifacts)
-                        .context("Failed to install Android plugin artifacts")?;
-                }
-
-                if matches!(self.bundle, BundleFormat::Ios | BundleFormat::MacOS)
-                    && !artifacts.swift_sources.is_empty()
-                {
-                    let names: Vec<_> = artifacts
-                        .swift_sources
-                        .iter()
-                        .map(|s| s.plugin_name.as_str().to_string())
-                        .collect();
-                    ctx.status_compiling_native_plugins(format!(
-                        "Swift build: {}",
-                        names.join(", ")
-                    ));
-
-                    // Compile Swift packages from source
-                    self.compile_swift_sources(&artifacts.swift_sources)
-                        .await
-                        .context("Failed to compile Swift packages")?;
-
-                    // Then embed Swift standard libraries
-                    self.embed_swift_stdlibs(&artifacts.swift_sources)
-                        .await
-                        .context("Failed to embed Swift standard libraries")?;
-                }
-
-                // Compile and install Apple Widget Extensions from Dioxus.toml config
-                if matches!(self.bundle, BundleFormat::Ios | BundleFormat::MacOS)
-                    && !self.config.ios.widget_extensions.is_empty()
-                {
-                    let names: Vec<_> = self
-                        .config
-                        .ios
-                        .widget_extensions
-                        .iter()
-                        .map(|w| w.display_name.clone())
-                        .collect();
-                    ctx.status_compiling_native_plugins(format!(
-                        "Widget build: {}",
-                        names.join(", ")
-                    ));
-                    self.compile_widget_extensions()
-                        .await
-                        .context("Failed to compile widget extensions")?;
-                }
-
-                self.optimize(ctx)
-                    .await
-                    .context("Failed to optimize build")?;
 
                 self.assemble(ctx)
                     .await
@@ -1591,29 +1453,6 @@ impl BuildRequest {
                 manifest.insert_asset(asset);
             }
 
-            if matches!(self.bundle, BundleFormat::Web)
-                && matches!(ctx.mode, BuildMode::Base { .. } | BuildMode::Fat)
-            {
-                if let Some(dir) = self.user_public_dir() {
-                    for entry in walkdir::WalkDir::new(&dir)
-                        .into_iter()
-                        .filter_map(|e| e.ok())
-                        .filter(|e| e.file_type().is_file())
-                    {
-                        let from = entry.path().to_path_buf();
-                        let relative_path = from.strip_prefix(&dir).unwrap();
-                        let to = format!("../{}", relative_path.display());
-                        manifest.insert_asset(BundledAsset::new(
-                            from.to_string_lossy().as_ref(),
-                            to.as_str(),
-                            manganis_core::AssetOptions::builder()
-                                .with_hash_suffix(false)
-                                .into_asset_options(),
-                        ));
-                    }
-                }
-            }
-
             manifest
         };
 
@@ -1835,275 +1674,15 @@ impl BuildRequest {
         Ok(())
     }
 
-    /// Bundle and compile Swift packages from source into dynamic frameworks.
-    ///
-    /// This function:
-    /// 1. Calls ios_swift::compile_swift_sources to compile Swift packages
-    /// 2. The function creates proper .framework bundles from the dylibs
-    /// 3. Installs the frameworks to the app's Frameworks folder
-    async fn compile_swift_sources(&self, swift_sources: &[SwiftPackageMetadata]) -> Result<()> {
-        if swift_sources.is_empty() {
-            return Ok(());
-        }
-
-        let build_dir = self.target_dir.join("swift-build");
-        std::fs::create_dir_all(&build_dir)?;
-
-        // Compile Swift sources and get the framework bundle path
-        let framework_path = super::ios_swift::compile_swift_sources(
-            swift_sources,
-            &self.triple,
-            &build_dir,
-            self.release,
-        )
-        .await?;
-
-        // If a framework was created, install it to the Frameworks folder
-        if let Some(framework) = framework_path {
-            self.install_swift_framework(&framework).await?;
-        }
-
-        Ok(())
-    }
-
-    /// Install a Swift framework bundle into the app's Frameworks directory.
-    async fn install_swift_framework(&self, framework_path: &Path) -> Result<()> {
-        let frameworks_dir = self.frameworks_folder();
-        std::fs::create_dir_all(&frameworks_dir)?;
-
-        let framework_name = framework_path
-            .file_name()
-            .ok_or_else(|| anyhow::anyhow!("Invalid framework path: no filename"))?;
-        let dest = frameworks_dir.join(framework_name);
-
-        // Remove existing framework if present
-        if dest.exists() {
-            std::fs::remove_dir_all(&dest)?;
-        }
-
-        // Copy the entire framework bundle
-        self.copy_build_dir_recursive(framework_path, &dest)?;
-
-        tracing::debug!(
-            "Installed Swift framework '{}' to {}",
-            framework_name.to_string_lossy(),
-            frameworks_dir.display()
-        );
-
-        Ok(())
-    }
-
-    /// Embed Swift standard libraries into the app bundle when Swift plugins are present.
-    async fn embed_swift_stdlibs(&self, swift_sources: &[SwiftPackageMetadata]) -> Result<()> {
-        if swift_sources.is_empty() {
-            return Ok(());
-        }
-
-        let platform_flag = match self.bundle {
-            BundleFormat::Ios => {
-                let triple_str = self.triple.to_string();
-                if triple_str.contains("sim") || triple_str.contains("x86_64") {
-                    "iphonesimulator"
-                } else {
-                    "iphoneos"
-                }
-            }
-            BundleFormat::MacOS => "macosx",
-            _ => return Ok(()),
-        };
-
-        let frameworks_dir = self.frameworks_folder();
-        std::fs::create_dir_all(&frameworks_dir)?;
-
-        let exe_path = self.main_exe();
-        if !exe_path.exists() {
-            anyhow::bail!(
-                "Expected executable at {} when embedding Swift stdlibs",
-                exe_path.display()
-            );
-        }
-
-        // Use swift-stdlib-tool to copy Swift runtime libraries needed by:
-        // 1. The main executable (--scan-executable)
-        // 2. Any Swift frameworks in the Frameworks folder (--scan-folder)
-        let output = Command::new("xcrun")
-            .arg("swift-stdlib-tool")
-            .arg("--copy")
-            .arg("--platform")
-            .arg(platform_flag)
-            .arg("--scan-executable")
-            .arg(&exe_path)
-            .arg("--scan-folder")
-            .arg(&frameworks_dir)
-            .arg("--destination")
-            .arg(&frameworks_dir)
-            .output()
-            .await?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            anyhow::bail!(
-                "swift-stdlib-tool failed: {}{}",
-                stderr.trim(),
-                if stdout.trim().is_empty() {
-                    "".to_string()
-                } else {
-                    format!(" | {}", stdout.trim())
-                }
-            );
-        }
-
-        Ok(())
-    }
-
-    /// Compile and install Apple Widget Extensions from Dioxus.toml config.
-    ///
-    /// This processes widget extensions declared in `[[ios.widget_extensions]]` by:
-    /// 1. Compiling the Swift package as a Widget Extension executable
-    /// 2. Creating the .appex bundle structure with Info.plist
-    /// 3. Installing to the app's PlugIns folder
-    async fn compile_widget_extensions(&self) -> Result<()> {
-        let widget_configs = &self.config.ios.widget_extensions;
-        if widget_configs.is_empty() {
-            return Ok(());
-        }
-
-        tracing::debug!(
-            "Compiling {} Apple Widget Extension(s)",
-            widget_configs.len()
-        );
-
-        let build_dir = self.target_dir.join("widget-build");
-        std::fs::create_dir_all(&build_dir)?;
-
-        let app_bundle_id = self.bundle_identifier();
-        let default_deployment_target = self
-            .config
-            .ios
-            .deployment_target
-            .as_deref()
-            .unwrap_or("16.0");
-
-        let plugins_dir = self.plugins_folder();
-        std::fs::create_dir_all(&plugins_dir)?;
-
-        for widget_config in widget_configs {
-            let source_path = self.package_manifest_dir().join(&widget_config.source);
-            let deployment_target = widget_config
-                .deployment_target
-                .as_deref()
-                .unwrap_or(default_deployment_target);
-
-            let widget_source = super::ios_swift::AppleWidgetSource {
-                source_path,
-                display_name: widget_config.display_name.clone(),
-                bundle_id_suffix: widget_config.bundle_id_suffix.clone(),
-                deployment_target: deployment_target.to_string(),
-                module_name: widget_config.module_name.clone(),
-            };
-
-            let appex_path = super::ios_swift::compile_apple_widget(
-                &widget_source,
-                &self.triple,
-                &build_dir,
-                &app_bundle_id,
-                self.release,
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "Failed to compile widget extension '{}'",
-                    widget_source.display_name
-                )
-            })?;
-
-            // Install the .appex bundle to PlugIns/
-            let appex_name = appex_path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "Widget.appex".to_string());
-            let dest_path = plugins_dir.join(&appex_name);
-
-            if dest_path.exists() {
-                std::fs::remove_dir_all(&dest_path)?;
-            }
-
-            self.copy_build_dir_recursive(&appex_path, &dest_path)?;
-
-            tracing::debug!(
-                "Installed widget extension '{}' to {}",
-                widget_source.display_name,
-                dest_path.display()
-            );
-        }
-
-        Ok(())
-    }
-
-    /// Take the output of rustc and make it into the main exe of the bundle
-    ///
-    /// For wasm, we'll want to run `wasm-bindgen` to make it a wasm binary along with some other optimizations
-    /// Other platforms we might do some stripping or other optimizations
     /// Move the executable to the workdir
     async fn write_executable(
         &self,
-        ctx: &BuildContext,
+        _ctx: &BuildContext,
         exe: &Path,
-        assets: &mut AssetManifest,
+        _assets: &mut AssetManifest,
     ) -> Result<()> {
-        match self.bundle {
-            // Run wasm-bindgen on the wasm binary and set its output to be in the bundle folder
-            // Also run wasm-opt on the wasm binary, and sets the index.html since that's also the "executable".
-            //
-            // The wasm stuff will be in a folder called "wasm" in the workdir.
-            //
-            // Final output format:
-            // ```
-            // dx/
-            //     app/
-            //         web/
-            //             bundle/
-            //             build/
-            //                 server.exe
-            //                 public/
-            //                     index.html
-            //                     wasm/
-            //                        app.wasm
-            //                        glue.js
-            //                        snippets/
-            //                            ...
-            //                     assets/
-            //                        logo.png
-            // ```
-            BundleFormat::Web => {
-                self.bundle_web(ctx, exe, assets).await?;
-            }
-
-            // this will require some extra oomf to get the multi architecture builds...
-            // for now, we just copy the exe into the current arch (which, sorry, is hardcoded for my m1)
-            // we'll want to do multi-arch builds in the future, so there won't be *one* exe dir to worry about
-            // eventually `exe_dir` and `main_exe` will need to take in an arch and return the right exe path
-            //
-            // todo(jon): maybe just symlink this rather than copy it?
-            // we might want to eventually use the objcopy logic to handle this
-            //
-            // https://github.com/rust-mobile/xbuild/blob/master/xbuild/template/lib.rs
-            // https://github.com/rust-mobile/xbuild/blob/master/apk/src/lib.rs#L19
-            //
-            // These are all super simple, just copy the exe into the folder
-            // eventually, perhaps, maybe strip + encrypt the exe?
-            BundleFormat::Android
-            | BundleFormat::MacOS
-            | BundleFormat::Windows
-            | BundleFormat::Linux
-            | BundleFormat::Ios
-            | BundleFormat::Server => {
-                std::fs::create_dir_all(self.exe_dir())?;
-                std::fs::copy(exe, self.main_exe())?;
-            }
-        }
-
+        std::fs::create_dir_all(self.exe_dir())?;
+        std::fs::copy(exe, self.main_exe())?;
         Ok(())
     }
 
@@ -2294,8 +1873,6 @@ impl BuildRequest {
         // Parallel Copy over the assets and keep track of progress with an atomic counter
         let progress = ctx.tx.clone();
         let ws_dir = self.workspace_dir();
-        let esbuild_path = crate::esbuild::Esbuild::path_if_installed();
-
         // Optimizing assets is expensive and blocking, so we do it in a tokio spawn blocking task
         tokio::task::spawn_blocking(move || {
             assets_to_transfer
@@ -2307,7 +1884,7 @@ impl BuildRequest {
                         "Starting asset copy {processing}/{asset_count} from {from_:?}"
                     );
 
-                    let res = process_file_to(options, from, to, esbuild_path.as_deref());
+                    let res = process_file_to(options, from, to, None);
                     if let Err(err) = res.as_ref() {
                         tracing::error!("Failed to copy asset {from:?}: {err}");
                     }
@@ -2325,11 +1902,6 @@ impl BuildRequest {
         })
         .await
         .map_err(|e| anyhow::anyhow!("A task failed while trying to copy assets: {e}"))??;
-
-        // Remove the wasm dir if we packaged it to an "asset"-type app
-        if self.should_bundle_to_asset() {
-            _ = std::fs::remove_dir_all(self.wasm_bindgen_out_dir());
-        }
 
         // Write the version file so we know what version of the optimizer we used
         self.write_app_manifest(assets).await?;
@@ -2588,10 +2160,6 @@ impl BuildRequest {
         artifacts.android_artifacts = android_artifacts;
         artifacts.swift_sources = swift_sources;
 
-        // If this is a web build, reset the index.html file in case it was modified by SSG
-        self.write_index_html(&artifacts.assets)
-            .context("Failed to write index.html")?;
-
         // Clean up temp object files (tip incremental objects + stub.o).
         // Cached dep objects in object_cache/ are NOT deleted — they persist across patches.
         for file in &temp_objects {
@@ -2609,50 +2177,6 @@ impl BuildRequest {
         let mut out_args = vec![];
 
         match self.linker_flavor() {
-            // wasm32-unknown-unknown -> use wasm-ld (gnu-lld)
-            //
-            // We need to import a few things - namely the memory and ifunc table.
-            //
-            // We can safely export everything, I believe, though that led to issues with the "fat"
-            // binaries that also might lead to issues here too. wasm-bindgen chokes on some symbols
-            // and the resulting JS has issues.
-            //
-            // We turn on both --pie and --experimental-pic but I think we only need --pie.
-            //
-            // We don't use *any* of the original linker args since they do lots of custom exports
-            // and other things that we don't need.
-            //
-            // The trickiest one here is -Crelocation-model=pic, which forces data symbols
-            // into a GOT, making it possible to import them from the main module.
-            //
-            // I think we can make relocation-model=pic work for non-wasm platforms, enabling
-            // fully relocatable modules with no host coordination in lieu of sending out
-            // the aslr slide at runtime.
-            LinkerFlavor::WasmLld => {
-                out_args.extend([
-                    "--fatal-warnings".to_string(),
-                    "--verbose".to_string(),
-                    "--import-memory".to_string(),
-                    "--import-table".to_string(),
-                    "--growable-table".to_string(),
-                    "--export".to_string(),
-                    "main".to_string(),
-                    "--allow-undefined".to_string(),
-                    "--no-demangle".to_string(),
-                    "--no-entry".to_string(),
-                    "--pie".to_string(),
-                    "--experimental-pic".to_string(),
-                ]);
-
-                // retain exports so post-processing has hooks to work with
-                for (idx, arg) in original_args.iter().enumerate() {
-                    if *arg == "--export" {
-                        out_args.push(arg.to_string());
-                        out_args.push(original_args[idx + 1].to_string());
-                    }
-                }
-            }
-
             // This uses "cc" and these args need to be ld compatible
             //
             // Most importantly, we want to pass `-dylib` to both CC and the linker to indicate that
@@ -2803,7 +2327,6 @@ impl BuildRequest {
         let extension = match self.linker_flavor() {
             LinkerFlavor::Darwin => "dylib",
             LinkerFlavor::Gnu => "so",
-            LinkerFlavor::WasmLld => "wasm",
             LinkerFlavor::Msvc => "dll",
             LinkerFlavor::Unsupported => "",
         };
@@ -2981,15 +2504,6 @@ impl BuildRequest {
         if let Some(last_object) = args.iter().rposition(|arg| arg.ends_with(".o")) {
             if archive_has_contents {
                 match self.linker_flavor() {
-                    LinkerFlavor::WasmLld => {
-                        args.insert(last_object, "--whole-archive".to_string());
-                        args.insert(last_object + 1, out_ar_path.display().to_string());
-                        args.insert(last_object + 2, "--no-whole-archive".to_string());
-                        args.retain(|arg| !arg.ends_with(".rlib"));
-                        for rlib in compiler_rlibs.iter().rev() {
-                            args.insert(last_object + 3, rlib.display().to_string());
-                        }
-                    }
                     LinkerFlavor::Gnu => {
                         args.insert(last_object, "-Wl,--whole-archive".to_string());
                         args.insert(last_object + 1, out_ar_path.display().to_string());
@@ -3040,7 +2554,7 @@ impl BuildRequest {
                 // Export `main` so subsecond can use it for a reference point
                 args.push("/EXPORT:main".to_string());
             }
-            LinkerFlavor::WasmLld | LinkerFlavor::Unsupported => {}
+            LinkerFlavor::Unsupported => {}
         }
 
         // We also need to remove the `-o` flag since we want the linker output to end up in the
@@ -3062,28 +2576,6 @@ impl BuildRequest {
         if let Some(flavor_idx) = args.iter().position(|arg| *arg == "-flavor") {
             args.remove(flavor_idx + 1);
             args.remove(flavor_idx);
-        }
-
-        // Note: Swift sources are now compiled as dynamic frameworks during the main build flow.
-        // Dynamic frameworks are loaded at runtime, not linked statically, so we don't add
-        // them to the linker args here. The framework will be installed to the Frameworks
-        // folder by compile_swift_sources() in the main bundle creation phase.
-        if matches!(
-            self.triple.operating_system,
-            OperatingSystem::IOS(_) | OperatingSystem::MacOSX { .. } | OperatingSystem::Darwin(_)
-        ) {
-            let workspace_dir = self.workspace_dir();
-            let swift_sources = super::ios_swift::extract_swift_metadata_from_link_args(
-                &rustc_args.link_args,
-                &workspace_dir,
-            );
-
-            if !swift_sources.is_empty() {
-                tracing::debug!(
-                    "Found {} Swift plugin source(s) - will be compiled as dynamic framework during bundle creation",
-                    swift_sources.len()
-                );
-            }
         }
 
         // Set the output file
@@ -3166,39 +2658,16 @@ impl BuildRequest {
         patch: &Path,
         cache: &HotpatchModuleCache,
     ) -> Result<JumpTable> {
-        use crate::build::patch::{
-            create_native_jump_table, create_wasm_jump_table, create_windows_jump_table,
-        };
-
-        let root_dir = self.root_dir();
-        let base_path = self.base_path();
+        use crate::build::patch::{create_native_jump_table, create_windows_jump_table};
         let triple = &self.triple;
 
         // Symbols are stored differently based on the platform, so we need to handle them differently.
-        // - Wasm requires the walrus crate and actually modifies the patch file
         // - windows requires the pdb crate and pdb files
         // - nix requires the object crate
-        let mut jump_table = match triple.operating_system {
+        let jump_table = match triple.operating_system {
             OperatingSystem::Windows => create_windows_jump_table(patch, cache)?,
-            _ if triple.architecture == Architecture::Wasm32 => {
-                create_wasm_jump_table(patch, cache)?
-            }
             _ => create_native_jump_table(patch, triple, cache)?,
         };
-
-        // root_dir: &Path,
-        //     base_path: Option<&str>,
-        // Rebase the wasm binary to be relocatable once the jump table is generated
-        if triple.architecture == target_lexicon::Architecture::Wasm32 {
-            // Make sure we use the dir relative to the public dir, so the web can load it as a proper URL
-            //
-            // ie we would've shipped `/Users/foo/Projects/dioxus/target/dx/project/debug/web/public/wasm/lib.wasm`
-            //    but we want to ship `/wasm/lib.wasm`
-            jump_table.lib = PathBuf::from(
-                "/".to_string() + base_path.unwrap_or_default().trim_start_matches('/'),
-            )
-            .join(jump_table.lib.strip_prefix(root_dir).unwrap())
-        }
 
         Ok(jump_table)
     }
@@ -3213,7 +2682,6 @@ impl BuildRequest {
             match name.to_str() {
                 Some("lld-link") => return LinkerFlavor::Msvc,
                 Some("lld-link.exe") => return LinkerFlavor::Msvc,
-                Some("wasm-ld") => return LinkerFlavor::WasmLld,
                 Some("ld64.lld") => return LinkerFlavor::Darwin,
                 Some("ld.lld") => return LinkerFlavor::Gnu,
                 Some("ld.gold") => return LinkerFlavor::Gnu,
@@ -3240,11 +2708,7 @@ impl BuildRequest {
                 OperatingSystem::MacOSX(_) => LinkerFlavor::Darwin,
                 OperatingSystem::Linux => LinkerFlavor::Gnu,
                 OperatingSystem::Windows => LinkerFlavor::Msvc,
-                _ => match self.triple.architecture {
-                    target_lexicon::Architecture::Wasm32 => LinkerFlavor::WasmLld,
-                    target_lexicon::Architecture::Wasm64 => LinkerFlavor::WasmLld,
-                    _ => LinkerFlavor::Unsupported,
-                },
+                _ => LinkerFlavor::Unsupported,
             },
         }
     }
@@ -3263,8 +2727,6 @@ impl BuildRequest {
         }
 
         let cc = match self.linker_flavor() {
-            LinkerFlavor::WasmLld => self.workspace.wasm_ld(),
-
             // On macOS, we use the system linker since it's usually there.
             // We could also use `lld` here, but it might not be installed by default.
             //
@@ -3483,12 +2945,6 @@ impl BuildRequest {
             cargo_args.push("-Clink-arg=/ENTRY:mainCRTStartup".to_string());
         }
 
-        // The bundle splitter needs relocation data to create a call-graph.
-        // This will automatically be erased by wasm-opt during the optimization step.
-        if self.bundle == BundleFormat::Web && self.wasm_split {
-            cargo_args.push("-Clink-args=--emit-relocs".to_string());
-        }
-
         // dx links android, thin builds, and fat builds with a custom linker.
         // Note: We don't intercept Darwin Base builds since Swift plugins are compiled as dynamic
         // frameworks that load at runtime, not linked statically into the binary.
@@ -3545,70 +3001,6 @@ impl BuildRequest {
                 "-Csave-temps=true".to_string(),
                 "-Clink-dead-code".to_string(),
             ]);
-
-            // We need to set some extra args that ensure all symbols make it into the final output
-            // and that the linker doesn't strip them out.
-            //
-            // This basically amounts of -all_load or --whole-archive, depending on the linker.
-            // We just assume an ld-like interface on macos and a gnu-ld interface elsewhere.
-            //
-            // macOS/iOS use ld64 but through the `cc` interface.
-            // cargo_args.push("-Clink-args=-Wl,-all_load".to_string());
-            //
-            // Linux and Android fit under this umbrella, both with the same clang-like entrypoint
-            // and the gnu-ld interface.
-            //
-            // cargo_args.push("-Clink-args=-Wl,--whole-archive".to_string());
-            //
-            // If windows -Wl,--whole-archive is required since it follows gnu-ld convention.
-            // There might be other flags on windows - we haven't tested windows thoroughly.
-            //
-            // cargo_args.push("-Clink-args=-Wl,--whole-archive".to_string());
-            // https://learn.microsoft.com/en-us/cpp/build/reference/wholearchive-include-all-library-object-files?view=msvc-170
-            //
-            // ------------------------------------------------------------
-            //
-            // if web, -Wl,--whole-archive is required since it follows gnu-ld convention.
-            //
-            // We also use --no-gc-sections and --export-table and --export-memory  to push
-            // said symbols into the export table.
-            //
-            // We use --emit-relocs to build up a solid call graph.
-            //
-            // rust uses its own wasm-ld linker which can be found here (it's just gcc-ld with a `-target wasm` flag):
-            // - ~/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld
-            // - ~/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/wasm-ld
-            //
-            // Note that we can't use --export-all, unfortunately, since some symbols are internal
-            // to wasm-bindgen and exporting them causes the JS generation to fail.
-            //
-            // We are basically replicating what emscripten does here with its dynamic linking
-            // approach where the MAIN_MODULE is very "fat" and exports the necessary arguments
-            // for the side modules to be linked in. This guide is really helpful:
-            //
-            // https://github.com/WebAssembly/tool-conventions/blob/main/DynamicLinking.md
-            //
-            // The tricky one is -Ctarget-cpu=mvp, which prevents rustc from generating externref
-            // entries.
-            //
-            // https://blog.rust-lang.org/2024/09/24/webassembly-targets-change-in-default-target-features/#disabling-on-by-default-webassembly-proposals
-            //
-            // It's fine that these exist in the base module but not in the patch.
-            if matches!(
-                self.triple.architecture,
-                target_lexicon::Architecture::Wasm32 | target_lexicon::Architecture::Wasm64
-            ) || self.triple.operating_system == OperatingSystem::Wasi
-            {
-                // cargo_args.push("-Ctarget-cpu=mvp".into()); // disabled due to changes in wasm-bindgne
-                cargo_args.push("-Clink-arg=--no-gc-sections".into());
-                cargo_args.push("-Clink-arg=--growable-table".into());
-                cargo_args.push("-Clink-arg=--export-table".into());
-                cargo_args.push("-Clink-arg=--export-memory".into());
-                cargo_args.push("-Clink-arg=--emit-relocs".into());
-                cargo_args.push("-Clink-arg=--export=__stack_pointer".into());
-                cargo_args.push("-Clink-arg=--export=__heap_base".into());
-                cargo_args.push("-Clink-arg=--export=__data_end".into());
-            }
         }
 
         cargo_args
@@ -3628,18 +3020,6 @@ impl BuildRequest {
         // Always bake the product name into the binary so bundled apps can find their assets
         // at runtime regardless of build profile (the asset directory structure uses the product name).
         env_vars.push((PRODUCT_NAME_ENV.into(), self.bundled_app_name().into()));
-
-        // If this is a release build, bake the base path and title into the binary with env vars.
-        // todo: should we even be doing this? might be better being a build.rs or something else.
-        if self.release {
-            if let Some(base_path) = self.trimmed_base_path() {
-                env_vars.push((ASSET_ROOT_ENV.into(), base_path.to_string().into()));
-            }
-            env_vars.push((
-                APP_TITLE_ENV.into(),
-                self.config.web.app.title.clone().into(),
-            ));
-        }
 
         // Assemble the rustflags by peering into the `.cargo/config.toml` file
         let rust_flags = self.rustflags.clone();
@@ -4059,9 +3439,6 @@ impl BuildRequest {
         let platform_dir = self.platform_dir();
 
         match self.bundle {
-            BundleFormat::Web => platform_dir.join("public"),
-            BundleFormat::Server => platform_dir.clone(), // ends up *next* to the public folder
-
             // These might not actually need to be called `.app` but it does let us run these with `open`
             BundleFormat::MacOS => platform_dir.join(format!("{}.app", self.bundled_app_name())),
             BundleFormat::Ios => platform_dir.join(format!("{}.app", self.bundled_app_name())),
@@ -4092,13 +3469,6 @@ impl BuildRequest {
             // mac/ios are unixy and dont have an exe extension
             BundleFormat::MacOS | BundleFormat::Ios => self.executable_name().to_string(),
 
-            // the server binary is always called "server" to avoid antivirus issues when the
-            // binary name changes between builds (the folder name already identifies the project)
-            BundleFormat::Server => match self.triple.operating_system {
-                OperatingSystem::Windows => "server.exe".to_string(),
-                _ => "server".to_string(),
-            },
-
             BundleFormat::Windows => match self.triple.operating_system {
                 OperatingSystem::Windows => format!("{}.exe", self.executable_name()),
                 _ => self.executable_name().to_string(),
@@ -4110,9 +3480,6 @@ impl BuildRequest {
                 let lib_name = self.android_lib_name();
                 format!("lib{lib_name}.so")
             }
-
-            // this will be wrong, I think, but not important?
-            BundleFormat::Web => format!("{}_bg.wasm", self.executable_name()),
 
             // todo: maybe this should be called AppRun?
             BundleFormat::Linux => self.executable_name().to_string(),
@@ -4934,41 +4301,19 @@ impl BuildRequest {
 
             // eventually we'll create the .appimage file, I guess?
             BundleFormat::Linux => {}
-
-            // These are served as folders, not appimages, so we don't need to do anything special (I think?)
-            // Eventually maybe write some secrets/.env files for the server?
-            // We could also distribute them as a deb/rpm for linux and msi for windows
-            BundleFormat::Web => {}
-            BundleFormat::Server => {}
         }
 
         Ok(())
     }
 
     /// Run the optimizers, obfuscators, minimizers, signers, etc
-    async fn optimize(&self, ctx: &BuildContext) -> Result<()> {
+    async fn optimize(&self) -> Result<()> {
         match self.bundle {
-            BundleFormat::Web => {
-                // Compress the asset dir
-                // If pre-compressing is enabled, we can pre_compress the wasm-bindgen output
-                let pre_compress = self.should_pre_compress_web_assets(self.release);
-
-                if pre_compress {
-                    ctx.status_compressing_assets();
-                    let asset_dir = self.asset_dir();
-                    tokio::task::spawn_blocking(move || {
-                        crate::fastfs::pre_compress_folder(&asset_dir, pre_compress)
-                    })
-                    .await
-                    .unwrap()?;
-                }
-            }
             BundleFormat::MacOS
             | BundleFormat::Windows
             | BundleFormat::Linux
             | BundleFormat::Ios
-            | BundleFormat::Android
-            | BundleFormat::Server => {}
+            | BundleFormat::Android => {}
         }
 
         Ok(())
@@ -5011,304 +4356,6 @@ impl BuildRequest {
     /// has enabled pre_compress in the web config.
     fn should_pre_compress_web_assets(&self, release: bool) -> bool {
         self.config.web.pre_compress & release
-    }
-
-    /// Check if the wasm output should be bundled to an asset type app.
-    fn should_bundle_to_asset(&self) -> bool {
-        self.release && !self.wasm_split && self.bundle == BundleFormat::Web
-    }
-
-    /// Bundle the web app
-    /// - Run wasm-bindgen
-    /// - Bundle split
-    /// - Run wasm-opt
-    /// - Register the .wasm and .js files with the asset system
-    async fn bundle_web(
-        &self,
-        ctx: &BuildContext,
-        exe: &Path,
-        assets: &mut AssetManifest,
-    ) -> Result<()> {
-        use crate::{wasm_bindgen::WasmBindgen, wasm_opt};
-        use std::fmt::Write;
-
-        // Locate the output of the build files and the bindgen output
-        // We'll fill these in a second if they don't already exist
-        let bindgen_outdir = self.wasm_bindgen_out_dir();
-        let post_bindgen_wasm = self.wasm_bindgen_wasm_output_file();
-        let should_bundle_split: bool = self.wasm_split;
-        let bindgen_version = self
-            .workspace
-            .wasm_bindgen_version()
-            .expect("this should have been checked by tool verification");
-
-        // Prepare any work dirs
-        _ = std::fs::remove_dir_all(&bindgen_outdir);
-        std::fs::create_dir_all(&bindgen_outdir)?;
-
-        // Lift the internal functions to exports
-        if ctx.mode == BuildMode::Fat {
-            let unprocessed = std::fs::read(exe)?;
-            let all_exported_bytes = crate::build::prepare_wasm_base_module(&unprocessed)?;
-            std::fs::write(exe, all_exported_bytes)?;
-        }
-
-        // Prepare our configuration
-        //
-        // we turn on debug symbols in dev mode
-        //
-        // We leave demangling to false since it's faster and these tools seem to prefer the raw symbols.
-        // todo(jon): investigate if the chrome extension needs them demangled or demangles them automatically.
-        let keep_debug = self.config.web.wasm_opt.debug
-            || self.debug_symbols
-            || self.wasm_split
-            || !self.release
-            || ctx.mode == BuildMode::Fat;
-        let keep_names = self.config.web.wasm_opt.keep_names
-            || self.keep_names
-            || self.wasm_split
-            || ctx.mode == BuildMode::Fat;
-        let demangle = false;
-        let wasm_opt_options = WasmOptConfig {
-            memory_packing: self.wasm_split,
-            debug: self.debug_symbols,
-            ..self.config.web.wasm_opt.clone()
-        };
-
-        // Run wasm-bindgen. Some of the options are not "optimal" but will be fixed up by wasm-opt
-        //
-        // There's performance implications here. Running with --debug is slower than without
-        // We're keeping around lld sections and names but wasm-opt will fix them
-        // todo(jon): investigate a good balance of wiping debug symbols during dev (or doing a double build?)
-        ctx.status_wasm_bindgen_start();
-        tracing::debug!(dx_src = ?TraceSrc::Bundle, "Running wasm-bindgen");
-        let start = std::time::Instant::now();
-        WasmBindgen::new(&bindgen_version)
-            .input_path(exe)
-            .target("web")
-            .debug(keep_debug)
-            .demangle(demangle)
-            .keep_debug(keep_debug)
-            .keep_lld_sections(true)
-            .out_name(self.executable_name())
-            .out_dir(&bindgen_outdir)
-            .remove_name_section(!keep_names)
-            .remove_producers_section(!keep_names)
-            .run()
-            .await
-            .context("Failed to generate wasm-bindgen bindings")?;
-        tracing::debug!(dx_src = ?TraceSrc::Bundle, "wasm-bindgen complete in {:?}", start.elapsed());
-
-        // Run bundle splitting if the user has requested it
-        // It's pretty expensive but because of rayon should be running separate threads, hopefully
-        // not blocking this thread. Dunno if that's true
-        if should_bundle_split {
-            ctx.status_splitting_bundle();
-
-            // Load the contents of these binaries since we need both of them
-            // We're going to use the default makeLoad glue from wasm-split
-            let original = std::fs::read(exe)?;
-            let bindgened = std::fs::read(&post_bindgen_wasm)?;
-            let mut glue = wasm_split_cli::MAKE_LOAD_JS.to_string();
-
-            // Run the emitter
-            let splitter = wasm_split_cli::Splitter::new(&original, &bindgened);
-            let modules = splitter
-                .context("Failed to parse wasm for splitter")?
-                .emit()
-                .context("Failed to emit wasm split modules")?;
-
-            // Write the chunks that contain shared imports
-            // These will be in the format of chunk_0_modulename.wasm - this is hardcoded in wasm-split
-            tracing::debug!("Writing split chunks to disk");
-            for (idx, chunk) in modules.chunks.iter().enumerate() {
-                let path = bindgen_outdir.join(format!("chunk_{}_{}.wasm", idx, chunk.module_name));
-                wasm_opt::write_wasm(&chunk.bytes, &path, &wasm_opt_options).await?;
-                writeln!(
-                    glue, "export const __wasm_split_load_chunk_{idx} = makeLoad(\"/{base_path}/assets/{url}\", [], fusedImports);",
-                    base_path = self.base_path_or_default(),
-                    url = assets
-                        .register_asset(&path, AssetOptions::builder().into_asset_options())?.bundled_path(),
-                )?;
-            }
-
-            // Write the modules that contain the entrypoints
-            tracing::debug!("Writing split modules to disk");
-            for (idx, module) in modules.modules.iter().enumerate() {
-                let comp_name = module
-                    .component_name
-                    .as_ref()
-                    .context("generated bindgen module has no name?")?;
-
-                let path = bindgen_outdir.join(format!("module_{idx}_{comp_name}.wasm"));
-                wasm_opt::write_wasm(&module.bytes, &path, &wasm_opt_options).await?;
-
-                let hash_id = module
-                    .hash_id
-                    .as_ref()
-                    .context("generated wasm-split bindgen module has no hash id?")?;
-
-                writeln!(
-                    glue,
-                    "export const __wasm_split_load_{module}_{hash_id}_{comp_name} = makeLoad(\"/{base_path}/assets/{url}\", [{deps}], fusedImports);",
-                    module = module.module_name,
-
-                    base_path = self.base_path_or_default(),
-
-                    // Again, register this wasm with the asset system
-                    url = assets
-                        .register_asset(&path, AssetOptions::builder().into_asset_options())?
-                        .bundled_path(),
-
-                    // This time, make sure to write the dependencies of this chunk
-                    // The names here are again, hardcoded in wasm-split - fix this eventually.
-                    deps = module
-                        .relies_on_chunks
-                        .iter()
-                        .map(|idx| format!("__wasm_split_load_chunk_{idx}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )?;
-            }
-
-            // Write the js binding
-            // It's not registered as an asset since it will get included in the main.js file
-            let js_output_path = bindgen_outdir.join("__wasm_split.js");
-            std::fs::write(&js_output_path, &glue)?;
-
-            // Make sure to write some entropy to the main.js file so it gets a new hash
-            // If we don't do this, the main.js file will be cached and never pick up the chunk names
-            let uuid = Uuid::new_v5(&Uuid::NAMESPACE_URL, glue.as_bytes());
-            std::fs::OpenOptions::new()
-                .append(true)
-                .open(self.wasm_bindgen_js_output_file())
-                .context("Failed to open main.js file")?
-                .write_all(format!("/*{uuid}*/").as_bytes())?;
-
-            // Write the main wasm_bindgen file and register it with the asset system
-            // This will overwrite the file in place
-            // We will wasm-opt it in just a second...
-            std::fs::write(&post_bindgen_wasm, modules.main.bytes).unwrap();
-        }
-
-        if matches!(ctx.mode, BuildMode::Fat) {
-            // add `export { __wbg_get_imports };` to the end of the wasmbindgen js file
-            let mut js = std::fs::read(self.wasm_bindgen_js_output_file())?;
-            writeln!(js, "\nexport {{ __wbg_get_imports }};")?;
-            std::fs::write(self.wasm_bindgen_js_output_file(), js)?;
-        }
-
-        // Make sure to optimize the main wasm file if requested or if bundle splitting
-        if should_bundle_split || self.release {
-            ctx.status_optimizing_wasm();
-            wasm_opt::optimize(&post_bindgen_wasm, &post_bindgen_wasm, &wasm_opt_options).await?;
-        }
-
-        if self.should_bundle_to_asset() {
-            // Make sure to register the main wasm file with the asset system
-            assets.register_asset(
-                &post_bindgen_wasm,
-                AssetOptions::builder().into_asset_options(),
-            )?;
-        }
-
-        // Now that the wasm is registered as an asset, we can write the js glue shim
-        self.write_js_glue_shim(assets)?;
-
-        if self.should_bundle_to_asset() {
-            // Register the main.js with the asset system so it bundles in the snippets and optimizes
-            assets.register_asset(
-                &self.wasm_bindgen_js_output_file(),
-                AssetOptions::js()
-                    .with_minify(true)
-                    .with_preload(true)
-                    .into_asset_options(),
-            )?;
-        }
-
-        // Write the index.html file with the pre-configured contents we got from pre-rendering
-        self.write_index_html(assets)?;
-
-        Ok(())
-    }
-
-    fn write_js_glue_shim(&self, assets: &AssetManifest) -> Result<()> {
-        let wasm_path = self.bundled_wasm_path(assets);
-
-        // Load and initialize wasm without requiring a separate javascript file.
-        // This also allows using a strict Content-Security-Policy.
-        let mut js = std::fs::OpenOptions::new()
-            .append(true)
-            .open(self.wasm_bindgen_js_output_file())?;
-        let mut buf_writer = std::io::BufWriter::new(&mut js);
-        writeln!(
-            buf_writer,
-            r#"
-globalThis.__wasm_split_main_initSync = initSync;
-
-// Actually perform the load
-__wbg_init({{module_or_path: "/{}/{wasm_path}"}}).then((wasm) => {{
-    // assign this module to be accessible globally
-    globalThis.__dx_mainWasm = wasm;
-    globalThis.__dx_mainInit = __wbg_init;
-    globalThis.__dx_mainInitSync = initSync;
-    globalThis.__dx___wbg_get_imports = __wbg_get_imports;
-
-    if (wasm.__wbindgen_start == undefined) {{
-        wasm.main();
-    }}
-}});
-"#,
-            self.base_path_or_default(),
-        )?;
-
-        Ok(())
-    }
-
-    /// Write the index.html file to the output directory. This must be called after the wasm and js
-    /// assets are registered with the asset system if this is a release build.
-    pub(crate) fn write_index_html(&self, assets: &AssetManifest) -> Result<()> {
-        let wasm_path = self.bundled_wasm_path(assets);
-        let js_path = self.bundled_js_path(assets);
-
-        // Write the index.html file with the pre-configured contents we got from pre-rendering
-        std::fs::write(
-            self.root_dir().join("index.html"),
-            self.prepare_html(assets, &wasm_path, &js_path).unwrap(),
-        )?;
-
-        Ok(())
-    }
-
-    fn bundled_js_path(&self, assets: &AssetManifest) -> String {
-        let wasm_bindgen_js_out = self.wasm_bindgen_js_output_file();
-        if self.should_bundle_to_asset() {
-            let name = assets
-                .get_first_asset_for_source(&wasm_bindgen_js_out)
-                .expect("The js source must exist before creating index.html");
-            format!("assets/{}", name.bundled_path())
-        } else {
-            format!(
-                "wasm/{}",
-                wasm_bindgen_js_out.file_name().unwrap().to_str().unwrap()
-            )
-        }
-    }
-
-    /// Get the path to the wasm-bindgen output files. Either the direct file or the optimized one depending on the build mode
-    fn bundled_wasm_path(&self, assets: &AssetManifest) -> String {
-        let wasm_bindgen_wasm_out = self.wasm_bindgen_wasm_output_file();
-        if self.should_bundle_to_asset() {
-            let name = assets
-                .get_first_asset_for_source(&wasm_bindgen_wasm_out)
-                .expect("The wasm source must exist before creating index.html");
-            format!("assets/{}", name.bundled_path())
-        } else {
-            format!(
-                "wasm/{}",
-                wasm_bindgen_wasm_out.file_name().unwrap().to_str().unwrap()
-            )
-        }
     }
 
     fn info_plist_contents(&self, bundle: BundleFormat) -> Result<String> {
@@ -5643,11 +4690,8 @@ __wbg_init({{module_or_path: "/{}/{wasm_path}"}}).then((wasm) => {{
                 .join("main")
                 .join("assets"),
 
-            // We put assets in public/assets for server apps
-            BundleFormat::Server => self.root_dir().join("public").join("assets"),
-
             // everyone else is soooo normal, just app/assets :)
-            BundleFormat::Web | BundleFormat::Ios | BundleFormat::Windows | BundleFormat::Linux => {
+            BundleFormat::Ios | BundleFormat::Windows | BundleFormat::Linux => {
                 self.root_dir().join("assets")
             }
         }
@@ -5666,7 +4710,6 @@ __wbg_init({{module_or_path: "/{}/{wasm_path}"}}).then((wasm) => {{
     fn exe_dir(&self) -> PathBuf {
         match self.bundle {
             BundleFormat::MacOS => self.root_dir().join("Contents").join("MacOS"),
-            BundleFormat::Web => self.root_dir().join("wasm"),
 
             // Android has a whole build structure to it
             BundleFormat::Android => self
@@ -5678,30 +4721,8 @@ __wbg_init({{module_or_path: "/{}/{wasm_path}"}}).then((wasm) => {{
                 .join(AndroidTools::android_jnilib(&self.triple)),
 
             // these are all the same, I think?
-            BundleFormat::Windows
-            | BundleFormat::Linux
-            | BundleFormat::Ios
-            | BundleFormat::Server => self.root_dir(),
+            BundleFormat::Windows | BundleFormat::Linux | BundleFormat::Ios => self.root_dir(),
         }
-    }
-
-    /// Get the path to the wasm bindgen temporary output folder
-    fn wasm_bindgen_out_dir(&self) -> PathBuf {
-        self.root_dir().join("wasm")
-    }
-
-    /// Get the path to the wasm bindgen javascript output file
-    pub(crate) fn wasm_bindgen_js_output_file(&self) -> PathBuf {
-        self.wasm_bindgen_out_dir()
-            .join(self.executable_name())
-            .with_extension("js")
-    }
-
-    /// Get the path to the wasm bindgen wasm output file
-    pub(crate) fn wasm_bindgen_wasm_output_file(&self) -> PathBuf {
-        self.wasm_bindgen_out_dir()
-            .join(format!("{}_bg", self.executable_name()))
-            .with_extension("wasm")
     }
 
     /// Get the path to the app manifest file
@@ -5731,11 +4752,9 @@ __wbg_init({{module_or_path: "/{}/{wasm_path}"}}).then((wasm) => {{
         self.verify_toolchain_installed().await?;
 
         match self.bundle {
-            BundleFormat::Web => self.verify_web_tooling().await?,
-            BundleFormat::Ios => self.verify_ios_tooling().await?,
-            BundleFormat::Android => self.verify_android_tooling().await?,
             BundleFormat::Linux => self.verify_linux_tooling().await?,
-            BundleFormat::MacOS | BundleFormat::Windows | BundleFormat::Server => {}
+            BundleFormat::MacOS | BundleFormat::Windows => {}
+            _ => {}
         }
 
         Ok(())
@@ -5791,84 +4810,6 @@ __wbg_init({{module_or_path: "/{}/{wasm_path}"}}).then((wasm) => {{
         }
 
         Ok(())
-    }
-
-    async fn verify_web_tooling(&self) -> Result<()> {
-        // Wasm bindgen
-        let krate_bindgen_version =
-            self.workspace
-                .wasm_bindgen_version()
-                .ok_or(anyhow::anyhow!(
-                    "failed to detect wasm-bindgen version, unable to proceed"
-                ))?;
-
-        WasmBindgen::verify_install(&krate_bindgen_version).await?;
-
-        // esbuild is used for JS asset processing
-        let _esbuild_path = crate::esbuild::Esbuild::get_or_install().await?;
-
-        Ok(())
-    }
-
-    /// Currently does nothing, but eventually we need to check that the mobile tooling is installed.
-    ///
-    /// For ios, this would be just aarch64-apple-ios + aarch64-apple-ios-sim, as well as xcrun and xcode-select
-    ///
-    /// We don't auto-install these yet since we're not doing an architecture check. We assume most users
-    /// are running on an Apple Silicon Mac, but it would be confusing if we installed these when we actually
-    /// should be installing the x86 versions.
-    async fn verify_ios_tooling(&self) -> Result<()> {
-        // open the simulator
-        // _ = tokio::process::Command::new("open")
-        //     .arg("/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app")
-        //     .output()
-        //     .await;
-
-        // Now xcrun to open the device
-        // todo: we should try and query the device list and/or parse it rather than hardcode this simulator
-        // _ = tokio::process::Command::new("xcrun")
-        //     .args(["simctl", "boot", "83AE3067-987F-4F85-AE3D-7079EF48C967"])
-        //     .output()
-        //     .await;
-
-        // if !rustup
-        //     .installed_toolchains
-        //     .contains(&"aarch64-apple-ios".to_string())
-        // {
-        //     tracing::error!("You need to install aarch64-apple-ios to build for ios. Run `rustup target add aarch64-apple-ios` to install it.");
-        // }
-
-        // if !rustup
-        //     .installed_toolchains
-        //     .contains(&"aarch64-apple-ios-sim".to_string())
-        // {
-        //     tracing::error!("You need to install aarch64-apple-ios to build for ios. Run `rustup target add aarch64-apple-ios` to install it.");
-        // }
-
-        Ok(())
-    }
-
-    /// Check if the android tooling is installed
-    ///
-    /// looks for the android sdk + ndk
-    ///
-    /// will do its best to fill in the missing bits by exploring the sdk structure
-    /// IE will attempt to use the Java installed from android studio if possible.
-    async fn verify_android_tooling(&self) -> Result<()> {
-        let linker = self
-            .workspace
-            .android_tools()?
-            .android_cc(&self.triple, self.min_sdk_version_or_default());
-
-        tracing::debug!("Verifying android linker: {linker:?}");
-
-        if linker.exists() {
-            return Ok(());
-        }
-
-        bail!(
-            "Android linker not found at {linker:?}. Please set the `ANDROID_NDK_HOME` environment variable to the root of your NDK installation."
-        );
     }
 
     /// Ensure the right dependencies are installed for linux apps.
@@ -6083,10 +5024,7 @@ __wbg_init({{module_or_path: "/{}/{wasm_path}"}}).then((wasm) => {{
     }
 
     pub(crate) fn patch_cache_exe(&self, exe: &Path) -> PathBuf {
-        match self.bundle {
-            BundleFormat::Web => self.wasm_bindgen_wasm_output_file(),
-            _ => exe.to_path_buf(),
-        }
+        exe.to_path_buf()
     }
 
     pub(crate) fn create_patch_cache(&self, exe: &Path) -> Result<HotpatchModuleCache> {
@@ -6096,192 +5034,8 @@ __wbg_init({{module_or_path: "/{}/{wasm_path}"}}).then((wasm) => {{
         )?)
     }
 
-    /// Users create an index.html for their SPA if they want it
-    ///
-    /// We always write our wasm as main.js and main_bg.wasm
-    ///
-    /// In prod we run the optimizer which bundles everything together properly
-    ///
-    /// So their index.html needs to include main.js in the scripts otherwise nothing happens?
-    ///
-    /// Seems like every platform has a weird file that declares a bunch of stuff
-    /// - web: index.html
-    /// - ios: info.plist
-    /// - macos: info.plist
-    /// - linux: appimage root thing?
-    /// - android: androidmanifest.xml
-    ///
-    /// You also might different variants of these files (staging / prod) and different flavors (eu/us)
-    ///
-    /// web's index.html is weird since it's not just a bundle format but also a *content* format
-    pub(crate) fn prepare_html(
-        &self,
-        assets: &AssetManifest,
-        wasm_path: &str,
-        js_path: &str,
-    ) -> Result<String> {
-        let mut html = {
-            const DEV_DEFAULT_HTML: &str = include_str!("../../assets/web/dev.index.html");
-            const PROD_DEFAULT_HTML: &str = include_str!("../../assets/web/prod.index.html");
-
-            let crate_root: &Path = &self.crate_dir();
-            let custom_html_file = crate_root.join("index.html");
-            let default_html = match self.release {
-                true => PROD_DEFAULT_HTML,
-                false => DEV_DEFAULT_HTML,
-            };
-            std::fs::read_to_string(custom_html_file).unwrap_or_else(|_| String::from(default_html))
-        };
-
-        // Inject any resources from the config into the html
-        self.inject_resources(assets, &mut html)?;
-
-        // Inject loading scripts if they are not already present
-        self.inject_loading_scripts(assets, &mut html);
-
-        // Replace any special placeholders in the HTML with resolved values
-        self.replace_template_placeholders(&mut html, wasm_path, js_path);
-
-        let title = self.config.web.app.title.clone();
-        Self::replace_or_insert_before("{app_title}", "</title", &title, &mut html);
-
-        Ok(html)
-    }
-
     fn is_dev_build(&self) -> bool {
         !self.release
-    }
-
-    // Inject any resources from the config into the html
-    fn inject_resources(&self, assets: &AssetManifest, html: &mut String) -> Result<()> {
-        use std::fmt::Write;
-
-        // Collect all resources into a list of styles and scripts
-        let resources = &self.config.web.resource;
-        let mut style_list = resources.style.clone().unwrap_or_default();
-        let mut script_list = resources.script.clone().unwrap_or_default();
-
-        if self.is_dev_build() {
-            style_list.extend(resources.dev.style.iter().cloned());
-            script_list.extend(resources.dev.script.iter().cloned());
-        }
-
-        let mut head_resources = String::new();
-
-        // Add all styles to the head
-        for style in &style_list {
-            writeln!(
-                &mut head_resources,
-                "<link rel=\"stylesheet\" href=\"{}\">",
-                &style.to_str().unwrap(),
-            )?;
-        }
-
-        // Add all scripts to the head
-        for script in &script_list {
-            writeln!(
-                &mut head_resources,
-                "<script src=\"{}\"></script>",
-                &script.to_str().unwrap(),
-            )?;
-        }
-
-        // Add the base path to the head if this is a debug build
-        if self.is_dev_build() {
-            if let Some(base_path) = &self.trimmed_base_path() {
-                head_resources.push_str(&format_base_path_meta_element(base_path));
-            }
-        }
-
-        // Inject any resources from manganis into the head
-        for asset in assets.unique_assets() {
-            let asset_path = asset.bundled_path();
-            match asset.options().variant() {
-                AssetVariant::Css(css_options) => {
-                    if css_options.preloaded() {
-                        _ = write!(
-                            head_resources,
-                            r#"<link rel="preload" as="style" href="/{{base_path}}/assets/{asset_path}" crossorigin>"#
-                        );
-                    }
-                    if css_options.static_head() {
-                        _ = write!(
-                            head_resources,
-                            r#"<link rel="stylesheet" href="/{{base_path}}/assets/{asset_path}" type="text/css">"#
-                        );
-                    }
-                }
-                AssetVariant::Image(image_options) => {
-                    if image_options.preloaded() {
-                        _ = write!(
-                            head_resources,
-                            r#"<link rel="preload" as="image" href="/{{base_path}}/assets/{asset_path}" crossorigin>"#
-                        );
-                    }
-                }
-                AssetVariant::Js(js_options) => {
-                    if js_options.preloaded() {
-                        _ = write!(
-                            head_resources,
-                            r#"<link rel="preload" as="script" href="/{{base_path}}/assets/{asset_path}" crossorigin>"#
-                        );
-                    }
-                    if js_options.static_head() {
-                        _ = write!(
-                            head_resources,
-                            r#"<script src="/{{base_path}}/assets/{asset_path}"></script>"#
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        // Do not preload the wasm file, because in Safari, preload as=fetch requires additional fetch() options to exactly match the network request
-        // And if they do not match then Safari downloads the wasm file twice.
-        // See https://github.com/wasm-bindgen/wasm-bindgen/blob/ac51055a4c39fa0affe02f7b63fb1d4c9b3ddfaf/crates/cli-support/src/js/mod.rs#L967
-        Self::replace_or_insert_before("{style_include}", "</head", &head_resources, html);
-
-        Ok(())
-    }
-
-    /// Inject loading scripts if they are not already present
-    fn inject_loading_scripts(&self, assets: &AssetManifest, html: &mut String) {
-        // If the current build opted out of injecting loading scripts, don't inject anything
-        if !self.inject_loading_scripts {
-            return;
-        }
-
-        // If not, insert the script
-        *html = html.replace(
-            "</body",
-            &format!(
-                r#"<script type="module" async src="/{}/{}"></script>
-            </body"#,
-                self.base_path_or_default(),
-                self.bundled_js_path(assets)
-            ),
-        );
-    }
-
-    /// Replace any special placeholders in the HTML with resolved values
-    fn replace_template_placeholders(&self, html: &mut String, wasm_path: &str, js_path: &str) {
-        let base_path = self.base_path_or_default();
-        *html = html.replace("{base_path}", base_path);
-
-        let app_name = &self.executable_name();
-
-        // If the html contains the old `{app_name}` placeholder, replace {app_name}_bg.wasm and {app_name}.js
-        // with the new paths
-        *html = html.replace("wasm/{app_name}_bg.wasm", wasm_path);
-        *html = html.replace("wasm/{app_name}.js", js_path);
-
-        // Otherwise replace the new placeholders
-        *html = html.replace("{wasm_path}", wasm_path);
-        *html = html.replace("{js_path}", js_path);
-
-        // Replace the app_name if we find it anywhere standalone
-        *html = html.replace("{app_name}", app_name);
     }
 
     /// Replace a string or insert the new contents before a marker
@@ -6326,26 +5080,6 @@ __wbg_init({{module_or_path: "/{}/{wasm_path}"}}).then((wasm) => {{
         canonical_path.starts_with(&canonical_static)
     }
 
-    /// Get the base path from the config or None if this is not a web or server build
-    pub(crate) fn base_path(&self) -> Option<&str> {
-        self.base_path
-            .as_deref()
-            .or(self.config.web.app.base_path.as_deref())
-            .filter(|_| matches!(self.bundle, BundleFormat::Web | BundleFormat::Server))
-    }
-
-    /// Get the normalized base path for the application with `/` trimmed from both ends.
-    pub(crate) fn trimmed_base_path(&self) -> Option<&str> {
-        self.base_path()
-            .map(|p| p.trim_matches('/'))
-            .filter(|p| !p.is_empty())
-    }
-
-    /// Get the trimmed base path or `.` if no base path is set
-    pub(crate) fn base_path_or_default(&self) -> &str {
-        self.trimmed_base_path().unwrap_or(".")
-    }
-
     /// Get the path to the package manifest directory
     pub(crate) fn package_manifest_dir(&self) -> PathBuf {
         self.workspace.krates[self.crate_package]
@@ -6364,118 +5098,6 @@ __wbg_init({{module_or_path: "/{}/{wasm_path}"}}).then((wasm) => {{
             .unwrap_or(28)
     }
 
-    pub(crate) async fn start_simulators(&self) -> Result<()> {
-        if self.device_name.is_some() {
-            return Ok(());
-        }
-
-        match self.bundle {
-            // Boot an iOS simulator if one is not already running.
-            //
-            // We always choose the most recently opened simulator based on the xcrun list.
-            // Note that simulators can be running but the simulator app itself is not open.
-            // Calling `open::that` is always fine, even on running apps, since apps are singletons.
-            BundleFormat::Ios => {
-                #[derive(Deserialize, Debug)]
-                struct XcrunListJson {
-                    // "com.apple.CoreSimulator.SimRuntime.iOS-18-4": [{}, {}, {}]
-                    devices: BTreeMap<String, Vec<XcrunDevice>>,
-                }
-
-                #[derive(Deserialize, Debug)]
-                struct XcrunDevice {
-                    #[serde(rename = "lastBootedAt")]
-                    last_booted_at: Option<String>,
-                    udid: String,
-                    name: String,
-                    state: String,
-                }
-                let xcrun_list = Command::new("xcrun")
-                    .arg("simctl")
-                    .arg("list")
-                    .arg("-j")
-                    .output()
-                    .await?;
-
-                let as_str = String::from_utf8_lossy(&xcrun_list.stdout);
-                let xcrun_list_json = serde_json::from_str::<XcrunListJson>(as_str.trim());
-                if let Ok(xcrun_list_json) = xcrun_list_json {
-                    if xcrun_list_json.devices.is_empty() {
-                        tracing::warn!(
-                            "No iOS sdks installed found. Please install the iOS SDK in Xcode."
-                        );
-                    }
-
-                    if let Some((_rt, devices)) = xcrun_list_json.devices.iter().next() {
-                        if devices.iter().all(|device| device.state != "Booted") {
-                            let last_booted =
-                                devices
-                                    .iter()
-                                    .max_by_key(|device| match device.last_booted_at {
-                                        Some(ref last_booted) => last_booted,
-                                        None => "2000-01-01T01:01:01Z",
-                                    });
-
-                            if let Some(device) = last_booted {
-                                tracing::info!("Booting iOS simulator: \"{}\"", device.name);
-                                Command::new("xcrun")
-                                    .arg("simctl")
-                                    .arg("boot")
-                                    .arg(&device.udid)
-                                    .output()
-                                    .await?;
-                            }
-                        }
-                    }
-                }
-                let path_to_xcode = Command::new("xcode-select")
-                    .arg("--print-path")
-                    .output()
-                    .await?;
-                let path_to_xcode: PathBuf = String::from_utf8_lossy(&path_to_xcode.stdout)
-                    .as_ref()
-                    .trim()
-                    .into();
-                let path_to_sim = path_to_xcode.join("Applications").join("Simulator.app");
-                open::that_detached(path_to_sim)?;
-            }
-
-            BundleFormat::Android => {
-                let tools = self.workspace.android_tools()?;
-                tokio::spawn(async move {
-                    let emulator = tools.emulator();
-                    let avds = Command::new(&emulator)
-                        .arg("-list-avds")
-                        .output()
-                        .await
-                        .unwrap();
-                    let avds = String::from_utf8_lossy(&avds.stdout);
-                    let avd = avds.trim().lines().next().map(|s| s.trim().to_string());
-                    if let Some(avd) = avd {
-                        tracing::info!("Booting Android emulator: \"{avd}\"");
-                        Command::new(&emulator)
-                            .arg("-avd")
-                            .arg(avd)
-                            .args(["-netdelay", "none", "-netspeed", "full"])
-                            .stdout(std::process::Stdio::null()) // prevent accumulating huge amounts of mem usage
-                            .stderr(std::process::Stdio::null()) // prevent accumulating huge amounts of mem usage
-                            .output()
-                            .await
-                            .unwrap();
-                    } else {
-                        tracing::warn!("No Android emulators found. Please create one using `emulator -avd <name>`");
-                    }
-                });
-            }
-
-            _ => {
-                // nothing - maybe on the web we should open the browser?
-            }
-        };
-
-        Ok(())
-    }
-
     /// Assemble a series of `--config key=value` arguments for the build command.
     ///
     /// This adds adhoc profiles that dx uses to isolate builds from each other. Normally if you ran
@@ -6488,18 +5110,12 @@ __wbg_init({{module_or_path: "/{}/{wasm_path}"}}).then((wasm) => {{
     /// of the adhoc profiles.
     ///
     /// The names of the profiles are:
-    /// - web-dev
-    /// - web-release
     /// - desktop-dev
     /// - desktop-release
-    /// - server-dev
-    /// - server-release
     /// - ios-dev
     /// - ios-release
     /// - android-dev
     /// - android-release
-    /// - liveview-dev
-    /// - liveview-release
     ///
     /// Note how every platform gets its own profile, and each platform has a dev and release profile.
     fn profile_args(&self) -> Vec<String> {
@@ -6522,20 +5138,6 @@ __wbg_init({{module_or_path: "/{}/{wasm_path}"}}).then((wasm) => {{
 
             // Add the profile definition first.
             args.push(format!(r#"profile.{profile}.inherits="{inherits}""#));
-
-            // The default dioxus experience is to lightly optimize the web build, both in debug and release
-            // Note that typically in release builds, you would strip debuginfo, but we actually choose to do
-            // that with wasm-opt tooling instead.
-            if matches!(self.bundle, BundleFormat::Web) {
-                if self.release {
-                    args.push(format!(r#"profile.{profile}.opt-level="s""#));
-                }
-
-                if self.wasm_split {
-                    args.push(format!(r#"profile.{profile}.lto=true"#));
-                    args.push(format!(r#"profile.{profile}.debug=true"#));
-                }
-            }
         }
 
         // Prepend --config to each argument
@@ -6592,7 +5194,6 @@ __wbg_init({{module_or_path: "/{}/{wasm_path}"}}).then((wasm) => {{
         let target_exe = match self.bundle {
             BundleFormat::MacOS => self.root_dir(),
             BundleFormat::Ios => self.root_dir(),
-            BundleFormat::Server => self.main_exe(),
             _ => bail!("Codesigning is only supported for MacOS and iOS bundles"),
         };
 
@@ -7195,4 +5796,3 @@ fn value_to_plist_xml(value: &serde_json::Value, indent: usize) -> String {
         serde_json::Value::Null => String::new(),
     }
 }
-

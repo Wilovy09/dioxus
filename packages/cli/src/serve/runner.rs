@@ -1,18 +1,11 @@
 use super::{AppBuilder, ServeUpdate, WebServer};
 use crate::{
     platform_override::CommandWithPlatformOverrides, BuildArtifacts, BuildId, BuildMode,
-    BuildTargets, BuilderUpdate, BundleFormat, HotpatchModuleCache, Result, ServeArgs, TailwindCli,
-    TraceSrc, Workspace,
+    BuildTargets, BuilderUpdate, HotpatchModuleCache, Result, ServeArgs, TraceSrc, Workspace,
 };
 use anyhow::{bail, Context};
-use dioxus_core::internal::{
-    HotReloadTemplateWithLocation, HotReloadedTemplate, TemplateGlobalKey,
-};
-use dioxus_devtools_types::HotReloadMsg;
+use dioxus_devtools::HotReloadMsg;
 use dioxus_dx_wire_format::BuildStage;
-use dioxus_html::HtmlCtx;
-use dioxus_rsx::CallBody;
-use dioxus_rsx_hotreload::{ChangedRsx, HotReloadResult};
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures_util::future::OptionFuture;
 use futures_util::StreamExt;
@@ -28,8 +21,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use syn::spanned::Spanned;
-use tokio::process::Command;
 
 /// This is the primary "state" object that holds the builds and handles for the running apps.
 ///
@@ -79,9 +70,6 @@ pub(crate) struct AppServer {
     // The arguments that should be forwarded to the server app when it is opened
     pub(crate) server_args: Vec<String>,
 
-    // Additional plugin-type tools
-    pub(crate) tw_watcher: tokio::task::JoinHandle<Result<()>>,
-
     // File changes that arrived while a build was in progress, to be processed after build completes
     pub(crate) pending_file_changes: Vec<PathBuf>,
 }
@@ -89,7 +77,6 @@ pub(crate) struct AppServer {
 pub(crate) struct CachedFile {
     contents: String,
     most_recent: Option<String>,
-    templates: HashMap<TemplateGlobalKey, HotReloadedTemplate>,
 }
 
 impl AppServer {
@@ -158,10 +145,7 @@ impl AppServer {
         // All servers will end up behind us (the devserver) but on a different port
         // This is so we can serve a loading screen as well as devtools without anything particularly fancy
         let fullstack = server.is_some();
-        let should_proxy_port = match client.bundle {
-            BundleFormat::Server => true,
-            _ => fullstack && !ssg,
-        };
+        let should_proxy_port = fullstack && !ssg;
 
         let proxied_port = should_proxy_port
             .then(|| get_available_port(devserver_bind_ip, None))
@@ -172,17 +156,6 @@ impl AppServer {
 
         let client = AppBuilder::new(&client)?;
         let server = server.map(|server| AppBuilder::new(&server)).transpose()?;
-
-        let tw_watcher = TailwindCli::serve(
-            client.build.package_manifest_dir(),
-            client.build.config.application.tailwind_input.clone(),
-            client.build.config.application.tailwind_output.clone(),
-        );
-
-        _ = client.build.start_simulators().await;
-
-        // Encourage the user to update to a new dx version
-        crate::update::log_if_cli_could_update();
 
         // Create the runner
         let mut runner = Self {
@@ -209,7 +182,6 @@ impl AppServer {
             cross_origin_policy,
             fullstack,
             ssg,
-            tw_watcher,
             server_args,
             client_args,
             pending_file_changes: Vec::new(),
@@ -248,27 +220,6 @@ impl AppServer {
     /// Returns the files and clears the pending list.
     pub(crate) fn take_pending_file_changes(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.pending_file_changes)
-    }
-
-    pub(crate) async fn rebuild_ssg(&mut self, devserver: &WebServer) {
-        if self.client.stage != BuildStage::Success {
-            return;
-        }
-        // Run SSG and cache static routes if the server build is done
-        if let Some(server) = self.server.as_mut() {
-            if !self.ssg || server.stage != BuildStage::Success {
-                return;
-            }
-            if let Err(err) = crate::pre_render_static_routes(
-                Some(devserver.devserver_address()),
-                server,
-                Some(&server.tx.clone()),
-            )
-            .await
-            {
-                tracing::error!("Failed to pre-render static routes: {err}");
-            }
-        }
     }
 
     pub(crate) async fn wait(&mut self) -> ServeUpdate {
@@ -340,11 +291,13 @@ impl AppServer {
     }
 
     /// Handle an update from the builder
-    pub(crate) async fn new_build_update(&mut self, update: &BuilderUpdate, devserver: &WebServer) {
-        if let BuilderUpdate::BuildReady { .. } = update {
-            // If the build is ready, we need to check if we need to pre-render with ssg
-            self.rebuild_ssg(devserver).await;
-        }
+    pub(crate) async fn new_build_update(
+        &mut self,
+        update: &BuilderUpdate,
+        _devserver: &WebServer,
+    ) {
+        // Nothing to do here for native builds
+        let _ = update;
     }
 
     /// Handle the list of changed files from the file watcher, attempting to aggressively prevent
@@ -369,142 +322,48 @@ impl AppServer {
             return;
         }
 
-        // If we have any changes to the rust files, we need to update the file map
-        let mut templates = vec![];
-
         // Prepare the hotreload message we need to send
         let mut assets = Vec::new();
         let mut needs_full_rebuild = false;
 
-        // We attempt to hotreload rsx blocks without a full rebuild
         for path in files {
-            // for various assets that might be linked in, we just try to hotreloading them forcefully
-            // That is, unless they appear in an include! macro, in which case we need to a full rebuild....
             let ext = path
                 .extension()
                 .and_then(|v| v.to_str())
                 .unwrap_or_default();
 
             // If it's an asset, we want to hotreload it
-            // todo(jon): don't hardcode this here
             if let Some(bundled_names) = self.client.hotreload_bundled_assets(path).await {
                 for bundled_name in bundled_names {
                     assets.push(PathBuf::from("/assets/").join(bundled_name));
                 }
             }
 
-            // If it's in the public dir, we sync it and trigger a full rebuild
+            // If it's in the public dir, trigger a full rebuild
             if self.client.build.path_is_in_public_dir(path) {
                 needs_full_rebuild = true;
                 continue;
             }
 
-            // If it's a rust file, we want to hotreload it using the filemap
+            // Rust file changes always need a rebuild/hotpatch
             if ext == "rs" {
-                // And grabout the contents
-                let Ok(new_contents) = std::fs::read_to_string(path) else {
-                    tracing::debug!("Failed to read rust file while hotreloading: {:?}", path);
-                    continue;
-                };
+                // Update cached contents for when we force a rebuild
+                if let Some(cached_file) = self.file_map.get_mut(path) {
+                    if let Ok(new_contents) = std::fs::read_to_string(path) {
+                        cached_file.most_recent = Some(new_contents);
+                    }
+                }
+                needs_full_rebuild = true;
+                continue;
+            }
 
-                // Get the cached file if it exists - ignoring if it doesn't exist
-                let Some(cached_file) = self.file_map.get_mut(path) else {
-                    tracing::debug!("No entry for file in filemap: {:?}", path);
-                    tracing::debug!("Filemap: {:#?}", self.file_map.keys());
-                    continue;
-                };
-
-                let Ok(local_path) = path.strip_prefix(self.workspace.workspace_root()) else {
-                    tracing::debug!("Skipping file outside workspace dir: {:?}", path);
-                    continue;
-                };
-
-                // We assume we can parse the old file and the new file, ignoring untracked rust files
-                let old_syn = syn::parse_file(&cached_file.contents);
-                let new_syn = syn::parse_file(&new_contents);
-                let (Ok(old_file), Ok(new_file)) = (old_syn, new_syn) else {
-                    tracing::debug!("Diff rsx returned not parseable");
-                    continue;
-                };
-
-                // Update the most recent version of the file, so when we force a rebuild, we keep operating on the most recent version
-                cached_file.most_recent = Some(new_contents);
-
-                // This assumes the two files are structured similarly. If they're not, we can't diff them
-                let Some(changed_rsx) = dioxus_rsx_hotreload::diff_rsx(&new_file, &old_file) else {
+            // Non-rust files depended on via include! or similar
+            if let Some(artifacts) = self.client.artifacts.as_ref() {
+                if artifacts.depinfo.files.contains(path) {
                     needs_full_rebuild = true;
                     break;
-                };
-
-                for ChangedRsx { old, new } in changed_rsx {
-                    let old_start = old.span().start();
-
-                    let old_parsed = syn::parse2::<CallBody>(old.tokens);
-                    let new_parsed = syn::parse2::<CallBody>(new.tokens);
-                    let (Ok(old_call_body), Ok(new_call_body)) = (old_parsed, new_parsed) else {
-                        continue;
-                    };
-
-                    // Format the template location, normalizing the path
-                    let file_name: String = local_path
-                        .components()
-                        .map(|c| c.as_os_str().to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join("/");
-
-                    // Returns a list of templates that are hotreloadable
-                    let results = HotReloadResult::new::<HtmlCtx>(
-                        &old_call_body.body,
-                        &new_call_body.body,
-                        file_name.clone(),
-                    );
-
-                    // If no result is returned, we can't hotreload this file and need to keep the old file
-                    let Some(results) = results else {
-                        needs_full_rebuild = true;
-                        break;
-                    };
-
-                    // Only send down templates that have roots, and ideally ones that have changed
-                    // todo(jon): maybe cache these and don't send them down if they're the same
-                    for (index, template) in results.templates {
-                        if template.roots.is_empty() {
-                            continue;
-                        }
-
-                        // Create the key we're going to use to identify this template
-                        let key = TemplateGlobalKey {
-                            file: file_name.clone(),
-                            line: old_start.line,
-                            column: old_start.column + 1,
-                            index,
-                        };
-
-                        // if the template is the same, don't send its
-                        if cached_file.templates.get(&key) == Some(&template) {
-                            continue;
-                        };
-
-                        cached_file.templates.insert(key.clone(), template.clone());
-                        templates.push(HotReloadTemplateWithLocation { template, key });
-                    }
                 }
             }
-
-            // If it's not a rust file, then it might be depended on via include! or similar
-            if ext != "rs" {
-                if let Some(artifacts) = self.client.artifacts.as_ref() {
-                    if artifacts.depinfo.files.contains(path) {
-                        needs_full_rebuild = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        // If the client is in a failed state, any changes to rsx should trigger a rebuild/hotpatch
-        if self.client.stage == BuildStage::Failed && !templates.is_empty() {
-            needs_full_rebuild = true
         }
 
         // todo - we need to distinguish between hotpatchable rebuilds and true full rebuilds.
@@ -534,7 +393,6 @@ impl AppServer {
             }
         } else {
             let msg = HotReloadMsg {
-                templates,
                 assets,
                 ms_elapsed: 0,
                 jump_table: Default::default(),
@@ -566,8 +424,7 @@ impl AppServer {
                 use crate::styles::NOTE_STYLE;
                 tracing::info!(dx_src = ?TraceSrc::Dev, "Hotreloading: {NOTE_STYLE}{}{NOTE_STYLE:#}", file);
 
-                if !server.has_hotreload_sockets() && self.client.build.bundle != BundleFormat::Web
-                {
+                if !server.has_hotreload_sockets() {
                     tracing::warn!("No clients to hotreload - try reloading the app!");
                 }
 
@@ -618,8 +475,7 @@ impl AppServer {
                 );
             }
 
-            let open_browser = self.client.builds_opened == 0 && self.open_browser;
-            self.open_all(devserver, open_browser).await?;
+            self.open_all(devserver).await?;
 
             // Give a second for the server to boot
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -639,14 +495,9 @@ impl AppServer {
     /// There's a number of issues we need to be careful to work around:
     /// - The server failing to boot or crashing on startup (and entering a boot loop)
     /// -
-    pub(crate) async fn open_all(
-        &mut self,
-        devserver: &WebServer,
-        open_browser: bool,
-    ) -> Result<()> {
+    pub(crate) async fn open_all(&mut self, devserver: &WebServer) -> Result<()> {
         let devserver_ip = devserver.devserver_address();
         let fullstack_address = devserver.proxied_server_address();
-        let displayed_address = devserver.displayed_address();
 
         // Always open the server first after the client has been built
         // Only open the server if it isn't prerendered and finished building
@@ -659,9 +510,7 @@ impl AppServer {
                 server
                     .open(
                         devserver_ip,
-                        displayed_address,
                         fullstack_address,
-                        false,
                         false,
                         BuildId::SECONDARY,
                         &self.server_args,
@@ -670,9 +519,8 @@ impl AppServer {
             }
         }
 
-        // Skip opening native client if still building (web can open anytime)
-        if self.client.build.bundle != BundleFormat::Web && self.client.stage < BuildStage::Success
-        {
+        // Skip opening native client if still building
+        if self.client.stage < BuildStage::Success {
             tracing::trace!("Skipping client open: will open once build completes");
             return Ok(());
         }
@@ -682,9 +530,7 @@ impl AppServer {
         self.client
             .open(
                 devserver_ip,
-                displayed_address,
                 fullstack_address,
-                open_browser,
                 self.always_on_top,
                 BuildId::PRIMARY,
                 &self.client_args,
@@ -701,26 +547,6 @@ impl AppServer {
         if let Some(server) = self.server.as_mut() {
             server.soft_kill().await;
         }
-
-        // If the client is running on Android, we need to remove the port forwarding
-        // todo: use the android tools "adb"
-        if matches!(self.client.build.bundle, BundleFormat::Android) {
-            if let Err(err) = Command::new(&self.workspace.android_tools()?.adb)
-                .arg("reverse")
-                .arg("--remove")
-                .arg(format!("tcp:{}", self.devserver_port))
-                .output()
-                .await
-            {
-                tracing::error!(
-                    "failed to remove forwarded port {}: {err}",
-                    self.devserver_port
-                );
-            }
-        }
-
-        // force the tailwind watcher to stop - if we don't, it eats our stdin
-        self.tw_watcher.abort();
 
         Ok(())
     }
@@ -872,15 +698,11 @@ impl AppServer {
     ) {
         match build_id {
             BuildId::PRIMARY => {
-                // multiple tabs on web can cause this to be called incorrectly, and it doesn't
-                // make any sense anyways
-                if self.client.build.bundle != BundleFormat::Web {
-                    if let Some(aslr_reference) = aslr_reference {
-                        self.client.aslr_reference = Some(aslr_reference);
-                    }
-                    if let Some(pid) = pid {
-                        self.client.pid = Some(pid);
-                    }
+                if let Some(aslr_reference) = aslr_reference {
+                    self.client.aslr_reference = Some(aslr_reference);
+                }
+                if let Some(pid) = pid {
+                    self.client.pid = Some(pid);
                 }
             }
             BuildId::SECONDARY => {
@@ -890,48 +712,14 @@ impl AppServer {
             }
             _ => {}
         }
-
-        // Assign the runtime asset dir to the runner
-        if self.client.build.bundle == BundleFormat::Ios {
-            // xcrun simctl get_app_container booted com.dioxuslabs
-            let res = Command::new("xcrun")
-                .arg("simctl")
-                .arg("get_app_container")
-                .arg("booted")
-                .arg(self.client.build.bundle_identifier())
-                .output()
-                .await;
-
-            if let Ok(res) = res {
-                tracing::trace!("Using runtime asset dir: {:?}", res);
-
-                if let Ok(out) = String::from_utf8(res.stdout) {
-                    let out = out.trim();
-
-                    tracing::trace!("Setting Runtime asset dir: {out:?}");
-                    self.client.runtime_asset_dir = Some(PathBuf::from(out));
-                }
-            }
-        }
     }
 
     /// Store the hot reload changes for any future clients that connect
     fn add_hot_reload_message(&mut self, msg: &HotReloadMsg) {
         let applied = &mut self.applied_client_hot_reload_message;
-
-        // Merge the assets, unknown files, and templates
-        // We keep the newer change if there is both a old and new change
-        let mut templates: HashMap<TemplateGlobalKey, _> = std::mem::take(&mut applied.templates)
-            .into_iter()
-            .map(|template| (template.key.clone(), template))
-            .collect();
         let mut assets: HashSet<PathBuf> =
             std::mem::take(&mut applied.assets).into_iter().collect();
-        for template in &msg.templates {
-            templates.insert(template.key.clone(), template.clone());
-        }
         assets.extend(msg.assets.iter().cloned());
-        applied.templates = templates.into_values().collect();
         applied.assets = assets.into_iter().collect();
         applied.jump_table = self.client.patches.last().cloned();
     }
@@ -991,7 +779,6 @@ impl AppServer {
                         CachedFile {
                             contents,
                             most_recent: None,
-                            templates: Default::default(),
                         },
                     );
                 }
@@ -1009,7 +796,6 @@ impl AppServer {
             if let Some(most_recent) = cached_file.most_recent.take() {
                 cached_file.contents = most_recent;
             }
-            cached_file.templates.clear();
         }
     }
 

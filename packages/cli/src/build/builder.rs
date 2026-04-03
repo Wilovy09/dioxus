@@ -1,22 +1,18 @@
 use crate::opt::process_file_to;
+use crate::BundleFormat;
 use crate::{
     build::cache::ObjectCache, serve::WebServer, verbosity_or_default, BuildArtifacts,
-    BuildRequest, BuildStage, BuilderUpdate, BundleFormat, ProgressRx, ProgressTx, Result,
-    RustcArgs, StructuredOutput,
+    BuildRequest, BuildStage, BuilderUpdate, ProgressRx, ProgressTx, Result, RustcArgs,
+    StructuredOutput,
 };
-use anyhow::{bail, Context, Error};
-use futures_util::{future::OptionFuture, pin_mut, FutureExt};
-use itertools::Itertools;
+use anyhow::Context;
+use futures_util::future::OptionFuture;
 use std::{
     collections::HashSet,
     env,
     time::{Duration, Instant, SystemTime},
 };
-use std::{
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    process::Stdio,
-};
+use std::{net::SocketAddr, path::PathBuf, process::Stdio};
 use subsecond_types::JumpTable;
 use target_lexicon::Architecture;
 use tokio::{
@@ -24,7 +20,6 @@ use tokio::{
     process::{Child, ChildStderr, ChildStdout, Command},
     task::JoinHandle,
 };
-use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use super::{BuildContext, BuildId, BuildMode, HotpatchModuleCache};
 
@@ -80,9 +75,6 @@ pub(crate) struct AppBuilder {
     // we don't map stdin today (todo) but most apps don't need it
     pub stdout: Option<Lines<BufReader<ChildStdout>>>,
     pub stderr: Option<Lines<BufReader<ChildStderr>>>,
-
-    // Android logcat stream (treated as stderr for error/warn levels)
-    pub adb_logcat_stdout: Option<UnboundedReceiverStream<String>>,
 
     /// Handle to the task that's monitoring the child process
     pub spawn_handle: Option<JoinHandle<Result<()>>>,
@@ -162,7 +154,6 @@ impl AppBuilder {
             child: None,
             stderr: None,
             stdout: None,
-            adb_logcat_stdout: None,
             spawn_handle: None,
             entropy_app_exe: None,
             artifacts: None,
@@ -227,18 +218,6 @@ impl AppBuilder {
                     Ok(Ok(_)) => StdoutReceived { msg: "Finished launching app".to_string() },
                     Ok(Err(err)) => StderrReceived { msg: err.to_string() },
                     Err(err) => StderrReceived { msg: err.to_string() }
-                }
-            },
-            Some(Some(msg)) = OptionFuture::from(self.adb_logcat_stdout.as_mut().map(|s| s.next())) => {
-                // Send as stderr for errors/warnings, stdout for info/debug
-                // Parse the priority level from a logcat line
-                //
-                // Logcat brief format: "I/TAG(12345): message"
-                // Returns the priority char (V, D, I, W, E, F)
-                if matches!(msg.chars().next().unwrap_or('I'), 'E' | 'W' | 'F') {
-                    StderrReceived { msg }
-                } else {
-                    StdoutReceived { msg }
                 }
             },
             Some(status) = OptionFuture::from(self.child.as_mut().map(|f| f.wait())) => {
@@ -581,13 +560,6 @@ impl AppBuilder {
             envs.push(("RUST_BACKTRACE".into(), "1".to_string()));
         }
 
-        if let Some(base_path) = krate.trimmed_base_path() {
-            envs.push((
-                dioxus_cli_config::ASSET_ROOT_ENV.into(),
-                base_path.to_string(),
-            ));
-        }
-
         if let Some(env_filter) = env::var_os("RUST_LOG").and_then(|e| e.into_string().ok()) {
             envs.push(("RUST_LOG".into(), env_filter));
         }
@@ -632,9 +604,7 @@ impl AppBuilder {
     pub(crate) async fn open(
         &mut self,
         devserver_ip: SocketAddr,
-        open_address: Option<SocketAddr>,
         start_fullstack_on_address: Option<SocketAddr>,
-        open_browser: bool,
         always_on_top: bool,
         build_id: BuildId,
         args: &[String],
@@ -648,34 +618,16 @@ impl AppBuilder {
 
         // We try to use stdin/stdout to communicate with the app
         match self.build.bundle {
-            // Unfortunately web won't let us get a proc handle to it (to read its stdout/stderr) so instead
-            // use use the websocket to communicate with it. I wish we could merge the concepts here,
-            // like say, opening the socket as a subprocess, but alas, it's simpler to do that somewhere else.
-            BundleFormat::Web => {
-                // Only the first build we open the web app, after that the user knows it's running
-                if open_browser {
-                    self.open_web(open_address.unwrap_or(devserver_ip));
-                }
-            }
-
-            BundleFormat::Ios => {
-                if let Some(device) = self.build.device_name.to_owned() {
-                    self.open_ios_device(&device).await?
-                } else {
-                    self.open_ios_sim(envs).await?
-                }
-            }
-
-            BundleFormat::Android => {
-                self.open_android(false, devserver_ip, envs, self.build.device_name.clone())
-                    .await?;
-            }
-
             // These are all just basically running the main exe, but with slightly different resource dir paths
-            BundleFormat::Server
-            | BundleFormat::MacOS
-            | BundleFormat::Windows
-            | BundleFormat::Linux => self.open_with_main_exe(envs, args)?,
+            BundleFormat::MacOS | BundleFormat::Windows | BundleFormat::Linux => {
+                self.open_with_main_exe(envs, args)?
+            }
+            _ => {
+                tracing::warn!(
+                    "Bundle format {:?} is not supported for native execution",
+                    self.build.bundle
+                );
+            }
         };
 
         self.builds_opened += 1;
@@ -719,7 +671,7 @@ impl AppBuilder {
         }
 
         // join the wait with a 100ms timeout
-        futures_util::select! {
+        tokio::select! {
             _ = process.wait().fuse() => {}
             _ = tokio::time::sleep(std::time::Duration::from_millis(1000)).fuse() => {}
         };
@@ -733,6 +685,28 @@ impl AppBuilder {
         if let Some(spawn_handle) = self.spawn_handle.take() {
             spawn_handle.abort();
         }
+    }
+
+    fn open_with_main_exe(&mut self, envs: Vec<(String, String)>, args: &[String]) -> Result<()> {
+        let main_exe = self.app_exe();
+
+        tracing::debug!("Opening app with main exe: {main_exe:?}");
+
+        let mut child = Command::new(main_exe)
+            .args(args)
+            .envs(envs)
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        self.stdout = Some(stdout.lines());
+        self.stderr = Some(stderr.lines());
+        self.child = Some(child);
+
+        Ok(())
     }
 
     pub(crate) async fn hotpatch(
@@ -763,16 +737,9 @@ impl AppBuilder {
             let to = asset_dir.join(bundled.bundled_path());
 
             tracing::debug!("Copying asset from patch: {}", from.display());
-            let esbuild = crate::esbuild::Esbuild::path_if_installed();
-            if let Err(e) = process_file_to(bundled.options(), &from, &to, esbuild.as_deref()) {
+            if let Err(e) = process_file_to(bundled.options(), &from, &to, None) {
                 tracing::error!("Failed to copy asset: {e}");
                 continue;
-            }
-
-            // If the emulator is android, we need to copy the asset to the device with `adb push asset /data/local/tmp/dx/assets/filename.ext`
-            if self.build.bundle == BundleFormat::Android {
-                let bundled_name = PathBuf::from(bundled.bundled_path());
-                _ = self.copy_file_to_android_tmp(&from, &bundled_name).await;
             }
         }
 
@@ -790,14 +757,7 @@ impl AppBuilder {
 
         tracing::debug!("Patching {} -> {}", original.display(), new.display());
 
-        let mut jump_table = self.build.create_jump_table(&new, cache)?;
-
-        // If it's android, we need to copy the assets to the device and then change the location of the patch
-        if self.build.bundle == BundleFormat::Android {
-            jump_table.lib = self
-                .copy_file_to_android_tmp(&new, &(PathBuf::from(new.file_name().unwrap())))
-                .await?;
-        }
+        let jump_table = self.build.create_jump_table(&new, cache)?;
 
         let changed_files = match &res.mode {
             BuildMode::Thin { changed_files, .. } => changed_files.clone(),
@@ -873,642 +833,16 @@ impl AppBuilder {
             // the asset would be in a new location because the contents and hash have changed. Since we are
             // hotreloading, we need to use the old asset location it was originally written to.
             let options = *resource.options();
-            let esbuild = crate::esbuild::Esbuild::path_if_installed();
-            let res = process_file_to(&options, &changed_file, &output_path, esbuild.as_deref());
+            let res = process_file_to(&options, &changed_file, &output_path, None);
             let bundled_name = PathBuf::from(resource.bundled_path());
             if let Err(e) = res {
                 tracing::debug!("Failed to hotreload asset {e}");
             }
 
-            // If the emulator is android, we need to copy the asset to the device with `adb push asset /data/local/tmp/dx/assets/filename.ext`
-            if self.build.bundle == BundleFormat::Android {
-                _ = self
-                    .copy_file_to_android_tmp(&changed_file, &bundled_name)
-                    .await;
-            }
             bundled_names.push(bundled_name);
         }
 
         Some(bundled_names)
-    }
-
-    /// Copy this file to the tmp folder on the android device, returning the path to the copied file
-    ///
-    /// When we push patches (.so), the runtime will dlopen the file from the tmp folder by first copying
-    /// it to shared memory. This is a workaround since not all android devices will be rooted and we
-    /// can't drop the file into the `/data/data/com.org.app/lib/` directory.
-    pub(crate) async fn copy_file_to_android_tmp(
-        &self,
-        changed_file: &Path,
-        bundled_name: &Path,
-    ) -> Result<PathBuf> {
-        let target = dioxus_cli_config::android_session_cache_dir().join(bundled_name);
-        tracing::debug!("Pushing asset to device: {target:?}");
-
-        let res = Command::new(&self.build.workspace.android_tools()?.adb)
-            .arg("push")
-            .arg(changed_file)
-            .arg(&target)
-            .output()
-            .await
-            .context("Failed to push asset to device");
-
-        if let Err(e) = res {
-            tracing::debug!("Failed to push asset to device: {e}");
-        }
-
-        Ok(target)
-    }
-
-    /// Open the native app simply by running its main exe
-    ///
-    /// Eventually, for mac, we want to run the `.app` with `open` to fix issues with `dylib` paths,
-    /// but for now, we just run the exe directly. Very few users should be caring about `dylib` search
-    /// paths right now, but they will when we start to enable things like swift integration.
-    ///
-    /// Server/liveview/desktop are all basically the same, though
-    fn open_with_main_exe(&mut self, envs: Vec<(String, String)>, args: &[String]) -> Result<()> {
-        let main_exe = self.app_exe();
-
-        tracing::debug!("Opening app with main exe: {main_exe:?}");
-
-        let mut child = Command::new(main_exe)
-            .args(args)
-            .envs(envs)
-            .stderr(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        let stderr = BufReader::new(child.stderr.take().unwrap());
-        self.stdout = Some(stdout.lines());
-        self.stderr = Some(stderr.lines());
-        self.child = Some(child);
-
-        Ok(())
-    }
-
-    /// Open the web app by opening the browser to the given address.
-    /// Check if we need to use https or not, and if so, add the protocol.
-    /// Go to the basepath if that's set too.
-    fn open_web(&self, address: SocketAddr) {
-        let base_path = self.build.base_path();
-        let https = self.build.config.web.https.enabled.unwrap_or_default();
-        let protocol = if https { "https" } else { "http" };
-        let base_path = match base_path {
-            Some(base_path) => format!("/{}", base_path.trim_matches('/')),
-            None => "".to_owned(),
-        };
-        _ = open::that_detached(format!("{protocol}://{address}{base_path}"));
-    }
-
-    /// Use `xcrun` to install the app to the simulator
-    /// With simulators, we're free to basically do anything, so we don't need to do any fancy codesigning
-    /// or entitlements, or anything like that.
-    ///
-    /// However, if there's no simulator running, this *might* fail.
-    ///
-    /// TODO(jon): we should probably check if there's a simulator running before trying to install,
-    /// and open the simulator if we have to.
-    async fn open_ios_sim(&mut self, envs: Vec<(String, String)>) -> Result<()> {
-        tracing::debug!("Installing app to simulator {:?}", self.build.root_dir());
-
-        let res = Command::new("xcrun")
-            .arg("simctl")
-            .arg("install")
-            .arg("booted")
-            .arg(self.build.root_dir())
-            .output()
-            .await?;
-
-        tracing::debug!("Installed app to simulator with exit code: {res:?}");
-
-        // Remap the envs to the correct simctl env vars
-        // iOS sim lets you pass env vars but they need to be in the format "SIMCTL_CHILD_XXX=XXX"
-        let ios_envs = envs
-            .iter()
-            .map(|(k, v)| (format!("SIMCTL_CHILD_{k}"), v.clone()));
-
-        let mut child = Command::new("xcrun")
-            .arg("simctl")
-            .arg("launch")
-            .arg("--console")
-            .arg("booted")
-            .arg(self.build.bundle_identifier())
-            .envs(ios_envs)
-            .stderr(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        let stderr = BufReader::new(child.stderr.take().unwrap());
-        self.stdout = Some(stdout.lines());
-        self.stderr = Some(stderr.lines());
-        self.child = Some(child);
-
-        Ok(())
-    }
-
-    /// Upload the app to the device and launch it
-    async fn open_ios_device(&mut self, device_query: &str) -> Result<()> {
-        let device_query = device_query.to_string();
-        let root_dir = self.build.root_dir().clone();
-        let application_id = self.build.bundle_identifier();
-        self.spawn_handle = Some(tokio::task::spawn(async move {
-            // 1. Find an active device
-            let device_uuid = Self::get_ios_device_uuid(&device_query).await?;
-
-            tracing::info!("Uploading app to iOS device, this might take a while...");
-
-            // 2. Install the app to the device
-            Self::install_ios_app(&device_uuid, &root_dir).await?;
-
-            // 3. Launch the app into the background, paused
-            Self::launch_ios_app_paused(&device_uuid, &application_id).await?;
-
-            Result::Ok(()) as Result<()>
-        }));
-
-        Ok(())
-    }
-
-    /// Parse the xcrun output to get the device based on its name and connected state.
-    ///
-    /// ```json, ignore
-    /// "connectionProperties" : {
-    ///   "authenticationType" : "manualPairing",
-    ///   "isMobileDeviceOnly" : false,
-    ///   "lastConnectionDate" : "2025-08-15T01:46:43.182Z",
-    ///   "pairingState" : "paired",
-    ///   "potentialHostnames" : [
-    ///     "00008130-0002058401E8001C.coredevice.local",
-    ///     "67054C13-C6C8-5AC2-B967-24C040AD3F17.coredevice.local"
-    ///   ],
-    ///   "transportType" : "localNetwork",
-    ///   "tunnelState" : "disconnected",
-    ///   "tunnelTransportProtocol" : "tcp"
-    /// },
-    /// "deviceProperties" : {
-    ///   "bootedFromSnapshot" : true,
-    ///   "bootedSnapshotName" : "com.apple.os.update-A771E2B3E8C155D1B1188896B3247851B64737ACDE91A5B6F6C1F03A541406AA",
-    ///   "ddiServicesAvailable" : false,
-    ///   "developerModeStatus" : "enabled",
-    ///   "hasInternalOSBuild" : false,
-    ///   "name" : "Jon’s iPhone (2)",
-    ///   "osBuildUpdate" : "22G86",
-    ///   "osVersionNumber" : "18.6",
-    ///   "rootFileSystemIsWritable" : false
-    /// }
-    /// ```
-    async fn get_ios_device_uuid(device_name_query: &str) -> Result<String> {
-        use serde_json::Value;
-
-        let tmpfile = tempfile::NamedTempFile::new()
-            .context("Failed to create temporary file for device list")?;
-
-        Command::new("xcrun")
-            .args([
-                "devicectl".to_string(),
-                "list".to_string(),
-                "devices".to_string(),
-                "--json-output".to_string(),
-                tmpfile.path().to_str().unwrap().to_string(),
-            ])
-            .output()
-            .await?;
-
-        let json: Value = serde_json::from_str(&std::fs::read_to_string(tmpfile.path())?)
-            .context("Failed to parse xcrun output")?;
-
-        let devices = json
-            .get("result")
-            .context("Failed to parse xcrun output")?
-            .get("devices")
-            .context("Failed to parse xcrun output")?
-            .as_array()
-            .context("Failed to get devices from xcrun output")?;
-
-        // by default, we just pick the first available device and then look for better fits.
-        let mut device_idx = 0;
-
-        match device_name_query.is_empty() {
-            // If the user provided a query, then we look through the device list looking for the right one.
-            // This searches both UUIDs and names, making it possible to paste an ID or a name.
-            false => {
-                use nucleo::{chars, Config, Matcher, Utf32Str};
-                let normalize = |c: char| chars::to_lower_case(chars::normalize(c));
-                let mut matcher = Matcher::new(Config::DEFAULT);
-                let mut best_score = 0;
-                let needle = device_name_query.chars().map(normalize).collect::<String>();
-                for (idx, device) in devices.iter().enumerate() {
-                    let device_name = device
-                        .get("deviceProperties")
-                        .and_then(|f| f.get("name"))
-                        .and_then(|n| n.as_str())
-                        .unwrap_or_default();
-                    let device_uuid = device
-                        .get("identifier")
-                        .and_then(|n| n.as_str())
-                        .unwrap_or_default();
-                    let haystack = format!("{device_name} {device_uuid}")
-                        .chars()
-                        .map(normalize)
-                        .collect::<String>();
-                    let name_score = matcher.fuzzy_match(
-                        Utf32Str::Ascii(haystack.as_bytes()),
-                        Utf32Str::Ascii(needle.as_bytes()),
-                    );
-                    if let Some(score) = name_score {
-                        if score > best_score {
-                            best_score = score;
-                            device_idx = idx;
-                        }
-                    }
-                }
-
-                if best_score == 0 {
-                    tracing::warn!(
-                        "No device found matching query: {device_name_query}. Using first available device."
-                    );
-                }
-            }
-
-            // If the query is empty, then we just find the first connected/available device
-            // This is somewhat based on the bundle format, since we don't want to accidentally upload
-            // iOS apps to watches/tvs
-            true => {
-                for (idx, device) in devices.iter().enumerate() {
-                    let is_paired = device
-                        .get("connectionProperties")
-                        .and_then(|g| g.get("pairingState"))
-                        .map(|s| s.as_str() == Some("paired"))
-                        .unwrap_or(false);
-
-                    let is_ios_device = matches!(
-                        device
-                            .get("hardwareProperties")
-                            .and_then(|h| h.get("deviceType"))
-                            .and_then(|s| s.as_str()),
-                        Some("iPhone") | Some("iPad") | Some("iPod")
-                    );
-
-                    let is_available = device
-                        .get("connectionProperties")
-                        .and_then(|c| c.get("tunnelState"))
-                        .and_then(|s| s.as_str())
-                        != Some("unavailable");
-
-                    if is_paired && is_ios_device && is_available {
-                        device_idx = idx;
-                        break;
-                    }
-                }
-            }
-        }
-
-        devices
-            .get(device_idx)
-            .context("No devices found")?
-            .get("identifier")
-            .and_then(|id| id.as_str())
-            .map(|s| s.to_string())
-            .context("Failed to extract device UUID")
-    }
-
-    async fn install_ios_app(device_uuid: &str, app_path: &Path) -> Result<()> {
-        let tmpfile = tempfile::NamedTempFile::new()
-            .context("Failed to create temporary file for device list")?;
-
-        // xcrun devicectl device install app --device <uuid> --path <path> --json-output
-        let output = Command::new("xcrun")
-            .args([
-                "devicectl",
-                "device",
-                "install",
-                "app",
-                "--device",
-                device_uuid,
-                &app_path.display().to_string(),
-                "--json-output",
-            ])
-            .arg(tmpfile.path())
-            .output()
-            .await?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-
-            if stderr.contains("DeviceLocked") || stderr.contains("device is locked") {
-                bail!(
-                    "Failed to install app: your device is locked.\n\
-                     Unlock your iPhone/iPad and try again."
-                );
-            }
-
-            if stderr.contains("cannot be installed on this device")
-                || stderr.contains("0xe8008012")
-            {
-                bail!(
-                    "Failed to install app: your device is not registered in the provisioning profile.\n\n\
-                     Your device UDID needs to be added to your Apple Developer account and the \
-                     provisioning profile regenerated.\n\n\
-                     To fix this:\n  \
-                     1. Accept the latest Program License Agreement at:\n     \
-                        https://developer.apple.com/account\n  \
-                     2. Register your device at:\n     \
-                        https://developer.apple.com/account/resources/devices\n  \
-                     3. Regenerate your provisioning profile to include the new device\n  \
-                     4. Or open any project in Xcode, select your device, and build —\n     \
-                        Xcode will update the profile automatically\n\n\
-                     Raw error: {stderr}"
-                );
-            }
-
-            if stderr.contains("provisioning profile")
-                || stderr.contains("ApplicationVerificationFailed")
-                || stderr.contains("code signature")
-            {
-                bail!(
-                    "Failed to install app: code signing error.\n\
-                     A valid provisioning profile was not found for this app.\n\n\
-                     To fix this:\n  \
-                     1. Accept the latest Program License Agreement at:\n     \
-                        https://developer.apple.com/account\n  \
-                     2. Open the project in Xcode, select your device, and build once —\n     \
-                        Xcode will set up signing and provisioning automatically\n  \
-                     3. Ensure your device is registered in your Apple Developer account\n\n\
-                     Raw error: {stderr}"
-                );
-            }
-
-            bail!("Failed to install app to device {device_uuid}: {stderr}");
-        }
-
-        Ok(())
-    }
-
-    async fn launch_ios_app_paused(device_uuid: &str, application_id: &str) -> Result<()> {
-        let tmpfile = tempfile::NamedTempFile::new()
-            .context("Failed to create temporary file for device list")?;
-        let output = Command::new("xcrun")
-            .args([
-                "devicectl",
-                "device",
-                "process",
-                "launch",
-                "--no-activate",
-                "--verbose",
-                "--device",
-                device_uuid,
-                application_id,
-                "--json-output",
-            ])
-            .arg(tmpfile.path())
-            .output()
-            .await?;
-
-        if !output.status.success() {
-            bail!("Failed to launch app: {output:?}");
-        }
-
-        let json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(tmpfile.path())?)
-                .context("Failed to parse xcrun output")?;
-
-        let status_pid = json["result"]["process"]["processIdentifier"]
-            .as_u64()
-            .context("Failed to extract process identifier")?;
-
-        let output = Command::new("xcrun")
-            .args([
-                "devicectl",
-                "device",
-                "process",
-                "resume",
-                "--device",
-                device_uuid,
-                "--pid",
-                &status_pid.to_string(),
-            ])
-            .output()
-            .await?;
-
-        if !output.status.success() {
-            bail!("Failed to resume app: {output:?}");
-        }
-
-        Ok(())
-    }
-
-    /// Launch the Android simulator and deploy the application.
-    ///
-    /// This function handles the process of starting the Android simulator, installing the APK,
-    /// forwarding the development server port, and launching the application on the simulator.
-    ///
-    /// The following `adb` commands are executed:
-    ///
-    /// 1. **Enable Root Access**:
-    ///    - `adb root`: Enables root access on the Android simulator, allowing for advanced operations like pushing files to restricted directories.
-    ///
-    /// 2. **Port Forwarding**:
-    ///    - `adb reverse tcp:<port> tcp:<port>`: Forwards the development server port from the host
-    ///      machine to the Android simulator, enabling communication between the app and the dev server.
-    ///
-    /// 3. **APK Installation**:
-    ///    - `adb install -r <apk_path>`: Installs the APK onto the Android simulator. The `-r` flag
-    ///      ensures that any existing installation of the app is replaced.
-    ///
-    /// 4. **Environment Variables**:
-    ///    - Writes environment variables to a `.env` file in the session cache directory.
-    ///    - `adb push <local_env_file> <device_env_file>`: Pushes the `.env` file to the Android device
-    ///      to configure runtime environment variables for the app.
-    ///
-    /// 5. **App Launch**:
-    ///    - `adb shell am start -n <package_name>/<activity_name>`: Launches the app on the Android
-    ///      simulator. The `<package_name>` and `<activity_name>` are derived from the app's configuration.
-    ///
-    /// # Notes
-    ///
-    /// - This function is asynchronous and spawns a background task to handle the simulator setup and app launch.
-    /// - The Android tools (`adb`) must be available in the system's PATH for this function to work.
-    /// - If the app fails to launch, errors are logged for debugging purposes.
-    ///
-    /// # Resources:
-    /// - <https://developer.android.com/studio/run/emulator-commandline>
-    async fn open_android(
-        &mut self,
-        root: bool,
-        devserver_socket: SocketAddr,
-        envs: Vec<(String, String)>,
-        device_name_query: Option<String>,
-    ) -> Result<()> {
-        let apk_path = self.build.debug_apk_path();
-        let session_cache = self.build.session_cache_dir();
-        let application_id = self.build.bundle_identifier();
-        let adb = self.build.workspace.android_tools()?.adb.clone();
-        let (stdout_tx, stdout_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-
-        // Start backgrounded since .open() is called while in the arm of the top-level match
-        let task = tokio::task::spawn(async move {
-            // call `adb root` so we can push patches to the device
-            if root {
-                if let Err(e) = Command::new(&adb).arg("root").output().await {
-                    tracing::error!("Failed to run `adb root`: {e}");
-                }
-            }
-
-            // Try to get the transport ID for the device in case there are multiple specified devices
-            // All future commands should use this since its the most recent.
-            let transport_id_args =
-                Self::get_android_device_transport_id(&adb, device_name_query.as_deref()).await;
-
-            // Wait for device to be ready
-            let cmd = Command::new(&adb)
-                .args(transport_id_args)
-                .arg("wait-for-device")
-                .arg("shell")
-                .arg(r#"while [[ -z $(getprop sys.boot_completed) ]]; do sleep 1; done;"#)
-                .output();
-            let cmd_future = cmd.fuse();
-            pin_mut!(cmd_future);
-            tokio::select! {
-                _ = &mut cmd_future => {}
-                _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                    tracing::info!("Waiting for android emulator to be ready...");
-                    _ = cmd_future.await;
-                }
-            }
-
-            let port = devserver_socket.port();
-            if let Err(e) = Command::new(&adb)
-                .arg("reverse")
-                .arg(format!("tcp:{port}"))
-                .arg(format!("tcp:{port}"))
-                .output()
-                .await
-            {
-                tracing::error!("failed to forward port {port}: {e}");
-            }
-
-            // Install
-            // adb install -r app-debug.apk
-            let res = Command::new(&adb)
-                .arg("install")
-                .arg("-r")
-                .arg(apk_path)
-                .output()
-                .await?;
-            let std_err = String::from_utf8_lossy(&res.stderr);
-            if !std_err.is_empty() {
-                tracing::error!("Failed to install apk with `adb`: {std_err}");
-            }
-
-            // Clear the session cache dir on the device
-            Command::new(&adb)
-                .arg("shell")
-                .arg("rm")
-                .arg("-rf")
-                .arg(dioxus_cli_config::android_session_cache_dir())
-                .output()
-                .await?;
-
-            // Write the env vars to a .env file in our session cache
-            let env_file = session_cache.join(".env");
-            _ = std::fs::write(
-                &env_file,
-                envs.iter()
-                    .map(|(key, value)| format!("{key}={value}"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
-
-            // Push the env file to the device
-            Command::new(&adb)
-                .arg("push")
-                .arg(env_file)
-                .arg(dioxus_cli_config::android_session_cache_dir().join(".env"))
-                .output()
-                .await?;
-
-            // eventually, use the user's MainActivity, not our MainActivity
-            // adb shell am start -n dev.dioxus.main/dev.dioxus.main.MainActivity
-            let activity_name = format!("{application_id}/dev.dioxus.main.MainActivity");
-            let res = Command::new(&adb)
-                .arg("shell")
-                .arg("am")
-                .arg("start")
-                .arg("-n")
-                .arg(activity_name)
-                .output()
-                .await?;
-            let std_err = String::from_utf8_lossy(res.stderr.trim_ascii());
-            if !std_err.is_empty() {
-                tracing::error!("Failed to start app with `adb`: {std_err}");
-            }
-
-            // Try to get the transport ID for the device
-            let transport_id_args =
-                Self::get_android_device_transport_id(&adb, device_name_query.as_deref()).await;
-
-            // Get the app's PID with retries
-            // Retry up to 10 times (10 seconds total) since app launch is asynchronous
-            let mut pid: Option<String> = None;
-            for attempt in 1..=10 {
-                match Self::get_android_app_pid(&adb, &application_id, &transport_id_args).await {
-                    Ok(p) => {
-                        pid = Some(p);
-                        break;
-                    }
-                    Err(_) if attempt < 10 => {
-                        tracing::debug!(
-                            "App PID not found yet, retrying in 1 second... (attempt {}/10)",
-                            attempt
-                        );
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
-                    Err(e) => {
-                        return Err(e).context(
-                            "Failed to get app PID after 10 attempts - app may not have started",
-                        );
-                    }
-                }
-            }
-
-            let pid = pid.context("Failed to get app PID")?;
-
-            // Spawn logcat with filtering
-            // By default: show only RustStdoutStderr (app Rust logs) and fatal errors
-            // With tracing enabled: show all logs from the app process
-            // Note: We always capture at DEBUG level, then filter in Rust based on trace flag
-            let mut child = Command::new(&adb)
-                .args(&transport_id_args)
-                .arg("logcat")
-                .arg("-v")
-                .arg("brief")
-                .arg("--pid")
-                .arg(&pid)
-                .arg("*:D") // Capture all logs at DEBUG level (filtered in Rust)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()?;
-
-            let stdout = child.stdout.take().unwrap();
-            let mut reader = BufReader::new(stdout).lines();
-
-            while let Ok(Some(line)) = reader.next_line().await {
-                _ = stdout_tx.send(line);
-            }
-
-            Ok::<(), Error>(())
-        });
-
-        self.spawn_handle = Some(task);
-        self.adb_logcat_stdout = Some(UnboundedReceiverStream::new(stdout_rx));
-
-        Ok(())
     }
 
     fn make_entropy_path(exe: &PathBuf) -> PathBuf {
@@ -1535,13 +869,14 @@ impl AppBuilder {
 
         // The requirement here is based on the platform, not necessarily our current architecture.
         let requires_entropy = match self.build.bundle {
-            // When running "bundled", we don't need entropy
-            BundleFormat::Web | BundleFormat::MacOS | BundleFormat::Ios | BundleFormat::Android => {
-                false
-            }
+            // When running "bundled" (macOS app bundle), we don't need entropy
+            BundleFormat::MacOS => false,
 
             // But on platforms that aren't running as "bundled", we do.
-            BundleFormat::Windows | BundleFormat::Linux | BundleFormat::Server => true,
+            BundleFormat::Windows | BundleFormat::Linux => true,
+
+            // Default: use entropy for unknown platforms
+            _ => true,
         };
 
         if requires_entropy || crate::devcfg::should_force_entropy() {
@@ -1610,162 +945,15 @@ impl AppBuilder {
         matches!(&self.stage, BuildStage::Success | BuildStage::Failed)
     }
 
-    pub(crate) async fn open_debugger(&mut self, server: &WebServer) -> Result<()> {
-        let url = match self.build.bundle {
-            BundleFormat::MacOS
-            | BundleFormat::Windows
-            | BundleFormat::Linux
-            | BundleFormat::Server => {
-                let Some(Some(pid)) = self.child.as_mut().map(|f| f.id()) else {
-                    tracing::warn!("No process to attach debugger to");
-                    return Ok(());
-                };
-
-                format!(
-                    "vscode://vadimcn.vscode-lldb/launch/config?{{'request':'attach','pid':{pid}}}"
-                )
-            }
-
-            BundleFormat::Web => {
-                // code --open-url "vscode://DioxusLabs.dioxus/debugger?uri=http://127.0.0.1:8080"
-                // todo - debugger could open to the *current* page afaik we don't have a way to have that info
-                let address = server.devserver_address();
-                let base_path = self.build.base_path();
-                let https = self.build.config.web.https.enabled.unwrap_or_default();
-                let protocol = if https { "https" } else { "http" };
-                let base_path = match base_path {
-                    Some(base_path) => format!("/{}", base_path.trim_matches('/')),
-                    None => "".to_owned(),
-                };
-                format!("vscode://DioxusLabs.dioxus/debugger?uri={protocol}://{address}{base_path}")
-            }
-
-            BundleFormat::Ios => {
-                let Some(pid) = self.pid else {
-                    tracing::warn!("No process to attach debugger to");
-                    return Ok(());
-                };
-
-                format!(
-                    "vscode://vadimcn.vscode-lldb/launch/config?{{'request':'attach','pid':{pid}}}"
-                )
-            }
-
-            // https://stackoverflow.com/questions/53733781/how-do-i-use-lldb-to-debug-c-code-on-android-on-command-line/64997332#64997332
-            // https://android.googlesource.com/platform/development/+/refs/heads/main/scripts/gdbclient.py
-            // run lldbserver on the device and then connect
-            //
-            // # TODO: https://code.visualstudio.com/api/references/vscode-api#debug and
-            // #       https://code.visualstudio.com/api/extension-guides/debugger-extension and
-            // #       https://github.com/vadimcn/vscode-lldb/blob/6b775c439992b6615e92f4938ee4e211f1b060cf/extension/pickProcess.ts#L6
-            //
-            // res = {
-            //     "name": "(lldbclient.py) Attach {} (port: {})".format(binary_name.split("/")[-1], port),
-            //     "type": "lldb",
-            //     "request": "custom",
-            //     "relativePathBase": root,
-            //     "sourceMap": { "/b/f/w" : root, '': root, '.': root },
-            //     "initCommands": ['settings append target.exec-search-paths {}'.format(' '.join(solib_search_path))],
-            //     "targetCreateCommands": ["target create {}".format(binary_name),
-            //                              "target modules search-paths add / {}/".format(sysroot)],
-            //     "processCreateCommands": ["gdb-remote {}".format(str(port))]
-            // }
-            //
-            // https://github.com/vadimcn/codelldb/issues/213
-            //
-            // lots of pain to figure this out:
-            //
-            // (lldb) image add target/dx/tw6/debug/android/app/app/src/main/jniLibs/arm64-v8a/libdioxusmain.so
-            // (lldb) settings append target.exec-search-paths target/dx/tw6/debug/android/app/app/src/main/jniLibs/arm64-v8a/libdioxusmain.so
-            // (lldb) process handle SIGSEGV --pass true --stop false --notify true (otherwise the java threads cause crash)
-            //
-            BundleFormat::Android => {
-                // adb push ./sdk/ndk/29.0.13113456/toolchains/llvm/prebuilt/darwin-x86_64/lib/clang/20/lib/linux/aarch64/lldb-server /tmp
-                // adb shell "/tmp/lldb-server --server --listen ..."
-                // "vscode://vadimcn.vscode-lldb/launch/config?{{'request':'connect','port': {}}}",
-                // format!(
-                //     "vscode://vadimcn.vscode-lldb/launch/config?{{'request':'attach','pid':{pid}}}"
-                // )
-                let tools = &self.build.workspace.android_tools()?;
-
-                // get the pid of the app
-                let pid = Command::new(&tools.adb)
-                    .arg("shell")
-                    .arg("pidof")
-                    .arg(self.build.bundle_identifier())
-                    .output()
-                    .await
-                    .ok()
-                    .and_then(|output| String::from_utf8(output.stdout).ok())
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-                    .unwrap();
-
-                // copy the lldb-server to the device
-                let lldb_server = tools
-                    .android_tools_dir()
-                    .parent()
-                    .unwrap()
-                    .join("lib")
-                    .join("clang")
-                    .join("20")
-                    .join("lib")
-                    .join("linux")
-                    .join("aarch64")
-                    .join("lldb-server");
-
-                tracing::info!("Copying lldb-server to device: {lldb_server:?}");
-
-                _ = Command::new(&tools.adb)
-                    .arg("push")
-                    .arg(lldb_server)
-                    .arg("/tmp/lldb-server")
-                    .output()
-                    .await;
-
-                // Forward requests on 10086 to the device
-                _ = Command::new(&tools.adb)
-                    .arg("forward")
-                    .arg("tcp:10086")
-                    .arg("tcp:10086")
-                    .output()
-                    .await;
-
-                // start the server - running it multiple times will make the subsequent ones fail (which is fine)
-                _ = Command::new(&tools.adb)
-                    .arg("shell")
-                    .arg(r#"cd /tmp && ./lldb-server platform --server --listen '*:10086'"#)
-                    .kill_on_drop(false)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn();
-
-                let program_path = self.build.main_exe();
-                format!(
-                    r#"vscode://vadimcn.vscode-lldb/launch/config?{{
-                        'name':'Attach to Android',
-                        'type':'lldb',
-                        'request':'attach',
-                        'pid': '{pid}',
-                        'processCreateCommands': [
-                            'platform select remote-android',
-                            'platform connect connect://localhost:10086',
-                            'settings set target.inherit-env false',
-                            'settings set target.inline-breakpoint-strategy always',
-                            'settings set target.process.thread.step-avoid-regexp \"JavaBridge|JDWP|Binder|ReferenceQueueDaemon\"',
-                            'process handle SIGSEGV --pass true --stop false --notify true"',
-                            'settings append target.exec-search-paths {program_path}',
-                            'attach --pid {pid}',
-                            'continue'
-                        ]
-                    }}"#,
-                    program_path = program_path.display(),
-                )
-                .lines()
-                .map(|line| line.trim())
-                .join("")
-            }
+    pub(crate) async fn open_debugger(&mut self, _server: &WebServer) -> Result<()> {
+        let Some(Some(pid)) = self.child.as_mut().map(|f| f.id()) else {
+            tracing::warn!("No process to attach debugger to");
+            return Ok(());
         };
+
+        let url = format!(
+            "vscode://vadimcn.vscode-lldb/launch/config?{{'request':'attach','pid':{pid}}}"
+        );
 
         tracing::info!("Opening debugger for [{}]: {url}", self.build.bundle);
 
@@ -1775,82 +963,5 @@ impl AppBuilder {
             .spawn();
 
         Ok(())
-    }
-
-    async fn get_android_device_transport_id(
-        adb: &PathBuf,
-        device_name_query: Option<&str>,
-    ) -> Vec<String> {
-        // If there are multiple devices, we pick the one matching the query
-        let mut device_specifier_args = vec![];
-
-        if let Some(device_name_query) = device_name_query {
-            if let Ok(res) = Command::new(adb).arg("devices").arg("-l").output().await {
-                let devices = String::from_utf8_lossy(&res.stdout);
-                let mut best_score = 0;
-                let mut device_identifier = "".to_string();
-                use nucleo::{chars, Config, Matcher, Utf32Str};
-                let mut matcher = Matcher::new(Config::DEFAULT);
-                let normalize = |c: char| chars::to_lower_case(chars::normalize(c));
-                let needle = device_name_query.chars().map(normalize).collect::<Vec<_>>();
-
-                for line in devices.lines() {
-                    let device_name = line.split_whitespace().next().unwrap_or("");
-                    let Some(transport_id) = line
-                        .split_whitespace()
-                        .find(|s| s.starts_with("transport_id:"))
-                        .map(|s| s.trim_start_matches("transport_id:"))
-                    else {
-                        continue;
-                    };
-
-                    let device_name = device_name.chars().map(normalize).collect::<Vec<_>>();
-                    let score = matcher
-                        .fuzzy_match(Utf32Str::Unicode(&device_name), Utf32Str::Unicode(&needle));
-                    if let Some(score) = score {
-                        if score > best_score {
-                            best_score = score;
-                            device_identifier = transport_id.to_string();
-                        }
-                    }
-                }
-
-                if best_score != 0 {
-                    device_specifier_args.push("-t".to_string());
-                    device_specifier_args.push(device_identifier.to_string());
-                }
-            }
-
-            if device_specifier_args.is_empty() {
-                tracing::warn!(
-                    "No device found matching query: {device_name_query}. Using default transport ID."
-                );
-            }
-        }
-
-        device_specifier_args
-    }
-
-    /// Get the PID of the running Android app
-    async fn get_android_app_pid(
-        adb: &Path,
-        application_id: &str,
-        transport_id_args: &[String],
-    ) -> Result<String> {
-        let output = Command::new(adb)
-            .args(transport_id_args)
-            .arg("shell")
-            .arg("pidof")
-            .arg(application_id)
-            .output()
-            .await?;
-
-        let pid = String::from_utf8(output.stdout)?.trim().to_string();
-
-        if pid.is_empty() {
-            anyhow::bail!("App process not found - may not have started yet");
-        }
-
-        Ok(pid)
     }
 }

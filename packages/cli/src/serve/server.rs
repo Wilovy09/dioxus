@@ -1,92 +1,77 @@
-use crate::{
-    config::WebHttpsConfig, serve::ServeUpdate, BuildId, BuildStage, BuilderUpdate, BundleFormat,
-    Result, TraceSrc,
-};
-use anyhow::{bail, Context};
-use axum::{
-    body::Body,
-    extract::{
-        ws::{Message, WebSocket},
-        Query, Request, State, WebSocketUpgrade,
-    },
-    http::{
-        header::{HeaderName, HeaderValue, CACHE_CONTROL, EXPIRES, PRAGMA},
-        Method, Response, StatusCode,
-    },
-    middleware::{self, Next},
-    response::IntoResponse,
-    routing::{get, get_service},
-    Extension, Router,
-};
-use dioxus_devtools_types::{DevserverMsg, HotReloadMsg};
+use crate::{serve::ServeUpdate, BuildId, BuildStage, BuilderUpdate, BundleFormat, Result};
+use anyhow::Context;
+use dioxus_devtools::{ClientMsg, DevserverMsg, HotReloadMsg};
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
-use futures_util::{
-    future,
-    stream::{self, FuturesUnordered},
-    StreamExt,
-};
-use hyper::HeaderMap;
-use rustls::crypto::{ring::default_provider, CryptoProvider};
+use futures_util::{future, stream::FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
-    convert::Infallible,
-    fs, io,
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
-    path::Path,
     sync::{Arc, RwLock},
     time::Duration,
 };
 use subsecond_types::JumpTable;
-use tokio::process::Command;
-use tower_http::{
-    cors::Any,
-    services::fs::{ServeDir, ServeFileSystemResponseBody},
-    ServiceBuilderExt,
-};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::net::TcpStream;
 
 use super::AppServer;
 
-/// The webserver that serves statics assets (if fullstack isn't already doing that) and the websocket
-/// communication layer that we use to send status updates and hotreloads to the client.
+/// The TCP server that handles devtools communication with connected clients.
 ///
-/// todo(jon): we should merge the build status and hotreload sockets into just a "devtools" socket
-/// which carries all the message types. This would make it easier for us to add more message types
-/// and better tooling on the pages that we serve.
+/// Clients connect via raw TCP and exchange length-prefixed JSON messages
+/// (4-byte big-endian length followed by JSON payload).
 pub(crate) struct WebServer {
     devserver_exposed_ip: IpAddr,
     devserver_bind_ip: IpAddr,
     devserver_port: u16,
     proxied_port: Option<u16>,
-    hot_reload_sockets: Vec<ConnectedWsClient>,
-    build_status_sockets: Vec<ConnectedWsClient>,
-    new_hot_reload_sockets: UnboundedReceiver<ConnectedWsClient>,
-    new_build_status_sockets: UnboundedReceiver<ConnectedWsClient>,
+    hot_reload_sockets: Vec<ConnectedClient>,
+    build_status_sockets: Vec<ConnectedClient>,
+    new_hot_reload_sockets: UnboundedReceiver<ConnectedClient>,
+    new_build_status_sockets: UnboundedReceiver<ConnectedClient>,
     build_status: SharedStatus,
     application_name: String,
     bundle: BundleFormat,
 }
 
-pub(crate) struct ConnectedWsClient {
-    socket: WebSocket,
+pub(crate) struct ConnectedClient {
+    reader: ReadHalf<TcpStream>,
+    writer: WriteHalf<TcpStream>,
     build_id: Option<BuildId>,
     aslr_reference: Option<u64>,
     pid: Option<u32>,
 }
 
+impl ConnectedClient {
+    /// Send a length-prefixed byte payload to the client.
+    async fn send_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        let len = bytes.len() as u32;
+        self.writer.write_all(&len.to_be_bytes()).await?;
+        self.writer.write_all(bytes).await?;
+        Ok(())
+    }
+
+    /// Read the next length-prefixed message from the client and deserialize it.
+    async fn recv_client_msg(&mut self) -> Option<ClientMsg> {
+        let mut len_buf = [0u8; 4];
+        self.reader.read_exact(&mut len_buf).await.ok()?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut buf = vec![0u8; len];
+        self.reader.read_exact(&mut buf).await.ok()?;
+        serde_json::from_slice(&buf).ok()
+    }
+}
+
 impl WebServer {
     pub const SELF_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
 
-    /// Start the development server.
-    /// This will set up the default http server if there's no server specified (usually via fullstack).
+    /// Start the development TCP server.
     ///
-    /// This will also start the websocket server that powers the devtools. If you want to communicate
-    /// with connected devtools clients, this is the place to do it.
+    /// Clients send a JSON handshake on connect; those carrying `aslr_reference`
+    /// are treated as hot-reload clients, the rest as build-status clients.
     pub(crate) fn start(runner: &AppServer) -> Result<Self> {
         let (hot_reload_sockets_tx, hot_reload_sockets_rx) = futures_channel::mpsc::unbounded();
         let (build_status_sockets_tx, build_status_sockets_rx) = futures_channel::mpsc::unbounded();
 
-        // Create the listener that we'll pass into the devserver, but save its IP here so
-        // we can display it to the user in the tui
         let devserver_bind_ip = runner.devserver_bind_ip;
         let devserver_port = runner.devserver_port;
         let proxied_port = runner.proxied_port;
@@ -99,23 +84,12 @@ impl WebServer {
             )
         })?;
 
-        let proxied_address = proxied_port.map(|port| SocketAddr::new(devserver_exposed_ip, port));
-
-        // Set up the router with some shared state that we'll update later to reflect the current state of the build
         let build_status = SharedStatus::new_with_starting_build();
-        let router = build_devserver_router(
-            runner,
+
+        tokio::spawn(devserver_mainloop(
+            listener,
             hot_reload_sockets_tx,
             build_status_sockets_tx,
-            proxied_address,
-            build_status.clone(),
-        )?;
-
-        // And finally, start the server mainloop
-        tokio::spawn(devserver_mainloop(
-            runner.client().build.config.web.https.clone(),
-            listener,
-            router,
         ));
 
         Ok(Self {
@@ -133,7 +107,7 @@ impl WebServer {
         })
     }
 
-    /// Wait for new clients to be connected and then save them
+    /// Wait for new clients to be connected and then save them.
     pub(crate) async fn wait(&mut self) -> ServeUpdate {
         let mut new_hot_reload_socket = self.new_hot_reload_sockets.next();
         let mut new_build_status_socket = self.new_build_status_sockets.next();
@@ -141,7 +115,7 @@ impl WebServer {
             .hot_reload_sockets
             .iter_mut()
             .enumerate()
-            .map(|(idx, socket)| async move { (idx, socket.socket.next().await) })
+            .map(|(idx, socket)| async move { (idx, socket.recv_client_msg().await) })
             .collect::<FuturesUnordered<_>>();
 
         tokio::select! {
@@ -163,10 +137,12 @@ impl WebServer {
                 if let Some(mut new_socket) = new_build_status_socket {
                     drop(new_message);
 
-                    // Update the socket with project info and current build status
-                    let project_info = SharedStatus::new(Status::ClientInit { application_name: self.application_name.clone(), bundle: self.bundle });
-                    if project_info.send_to(&mut new_socket.socket).await.is_ok() {
-                        _ = self.build_status.send_to(&mut new_socket.socket).await;
+                    let project_info = SharedStatus::new(Status::ClientInit {
+                        application_name: self.application_name.clone(),
+                        bundle: self.bundle,
+                    });
+                    if project_info.send_to(&mut new_socket).await.is_ok() {
+                        _ = self.build_status.send_to(&mut new_socket).await;
                         self.build_status_sockets.push(new_socket);
                     }
                     return future::pending::<ServeUpdate>().await;
@@ -176,8 +152,8 @@ impl WebServer {
             }
             Some((idx, message)) = new_message.next() => {
                 match message {
-                    Some(Ok(msg)) => return ServeUpdate::WsMessage { msg, bundle: BundleFormat::Web },
-                    _ => {
+                    Some(msg) => return ServeUpdate::WsMessage { msg, bundle: self.bundle },
+                    None => {
                         drop(new_message);
                         _ = self.hot_reload_sockets.remove(idx);
                     }
@@ -190,17 +166,16 @@ impl WebServer {
 
     pub(crate) async fn shutdown(&mut self) {
         self.send_shutdown().await;
-        for mut socket in self.hot_reload_sockets.drain(..) {
-            _ = socket.socket.send(Message::Close(None)).await;
-        }
+        // Dropping the clients closes the TCP connections.
+        self.hot_reload_sockets.drain(..);
     }
 
     /// Sends the current build status to all clients.
     async fn send_build_status(&mut self) {
+        let status = self.build_status.clone();
         let mut i = 0;
         while i < self.build_status_sockets.len() {
-            let socket = &mut self.build_status_sockets[i];
-            if self.build_status.send_to(&mut socket.socket).await.is_err() {
+            if status.send_to(&mut self.build_status_sockets[i]).await.is_err() {
                 self.build_status_sockets.remove(i);
             } else {
                 i += 1;
@@ -280,19 +255,11 @@ impl WebServer {
 
         tracing::trace!("Sending hotreload to clients {:?}", reload);
 
-        let msg = DevserverMsg::HotReload(reload);
-        let msg = serde_json::to_string(&msg).unwrap();
+        let bytes = serde_json::to_vec(&DevserverMsg::HotReload(reload)).unwrap();
 
-        // Send the changes to any connected clients
         let mut i = 0;
         while i < self.hot_reload_sockets.len() {
-            let socket = &mut self.hot_reload_sockets[i];
-            if socket
-                .socket
-                .send(Message::Text(msg.clone().into()))
-                .await
-                .is_err()
-            {
+            if self.hot_reload_sockets[i].send_bytes(&bytes).await.is_err() {
                 self.hot_reload_sockets.remove(i);
             } else {
                 i += 1;
@@ -310,7 +277,6 @@ impl WebServer {
         let msg = DevserverMsg::HotReload(HotReloadMsg {
             jump_table: Some(jump_table),
             ms_elapsed: time_taken.as_millis() as u64,
-            templates: vec![],
             assets: vec![],
             for_pid,
             for_build_id: Some(build.0 as _),
@@ -352,11 +318,9 @@ impl WebServer {
 
     /// Sends a devserver message to all connected clients.
     async fn send_devserver_message_to_all(&mut self, msg: DevserverMsg) {
+        let bytes = serde_json::to_vec(&msg).unwrap();
         for socket in self.hot_reload_sockets.iter_mut() {
-            _ = socket
-                .socket
-                .send(Message::Text(serde_json::to_string(&msg).unwrap().into()))
-                .await;
+            _ = socket.send_bytes(&bytes).await;
         }
     }
 
@@ -382,10 +346,7 @@ impl WebServer {
     }
 
     pub fn server_address(&self) -> Option<SocketAddr> {
-        match self.bundle {
-            BundleFormat::Web | BundleFormat::Server => Some(self.devserver_address()),
-            _ => self.proxied_server_address(),
-        }
+        self.proxied_server_address()
     }
 
     /// Get the address the server is running - showing 127.0.0.1 if the devserver is bound to 0.0.0.0
@@ -405,330 +366,72 @@ impl WebServer {
     }
 }
 
+#[derive(Deserialize)]
+struct TcpHandshake {
+    aslr_reference: Option<u64>,
+    build_id: Option<BuildId>,
+    pid: Option<u32>,
+}
+
+/// Accept TCP connections, read the handshake, and route each client to the
+/// appropriate channel based on whether it carries `aslr_reference`.
 async fn devserver_mainloop(
-    https_cfg: WebHttpsConfig,
     listener: TcpListener,
-    router: Router,
+    hot_reload_tx: UnboundedSender<ConnectedClient>,
+    build_status_tx: UnboundedSender<ConnectedClient>,
 ) -> Result<()> {
-    // We have a native listener that we're going to give to tokio, so we need to make it non-blocking
     let _ = listener.set_nonblocking(true);
+    let listener = tokio::net::TcpListener::from_std(listener)?;
 
-    // If we're not using rustls, just use regular axum
-    if https_cfg.enabled != Some(true) {
-        axum::serve(
-            tokio::net::TcpListener::from_std(listener).unwrap(),
-            router.into_make_service(),
-        )
-        .await?;
-        return Ok(());
-    }
+    loop {
+        let (stream, _addr) = match listener.accept().await {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
 
-    // If we're using rustls, we need to install the provider, get the cert/key paths, and then set up rustls
-    if let Err(provider) = CryptoProvider::install_default(default_provider()) {
-        bail!("Failed to install default CryptoProvider: {provider:?}");
-    }
-    let (cert_path, key_path) = get_rustls(&https_cfg).await?;
-    let rustls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert_path, key_path).await?;
+        let hot_reload_tx = hot_reload_tx.clone();
+        let build_status_tx = build_status_tx.clone();
 
-    axum_server::from_tcp_rustls(listener, rustls)
-        .serve(router.into_make_service())
-        .await?;
+        tokio::spawn(async move {
+            let (mut reader, writer) = tokio::io::split(stream);
 
-    Ok(())
-}
+            let mut len_buf = [0u8; 4];
+            if reader.read_exact(&mut len_buf).await.is_err() {
+                return;
+            }
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut buf = vec![0u8; len];
+            if reader.read_exact(&mut buf).await.is_err() {
+                return;
+            }
 
-/// Sets up and returns a router
-///
-/// Steps include:
-/// - Setting up cors
-/// - Setting up the proxy to the endpoint specified in the config
-/// - Setting up the file serve service
-/// - Setting up the websocket endpoint for devtools
-fn build_devserver_router(
-    runner: &AppServer,
-    hot_reload_sockets: UnboundedSender<ConnectedWsClient>,
-    build_status_sockets: UnboundedSender<ConnectedWsClient>,
-    fullstack_address: Option<SocketAddr>,
-    build_status: SharedStatus,
-) -> Result<Router> {
-    let mut router = Router::new();
-    let build = runner.client();
-
-    // Setup proxy for the endpoint specified in the config
-    for proxy_config in build.build.config.web.proxy.iter() {
-        router = super::proxy::add_proxy(router, proxy_config)?;
-    }
-
-    // For fullstack, liveview, and server, forward all requests to the inner server
-    if runner.proxied_port.is_some() {
-        tracing::debug!("Proxying requests to fullstack server at {fullstack_address:?}");
-        let address = fullstack_address.context("No fullstack address specified")?;
-        tracing::debug!("Proxying requests to fullstack server at {address}");
-        router = router.fallback_service(super::proxy::proxy_to(
-            format!("http://{address}").parse().unwrap(),
-            true,
-            |error| {
-                Response::builder()
-                    .status(StatusCode::INTERNAL_SERVER_ERROR)
-                    .body(Body::from(format!(
-                        "Backend connection failed. The backend is likely still starting up. Please try again in a few seconds. Error: {error:#?}"
-                    )))
-                    .unwrap()
-            },
-        ));
-    } else {
-        // Otherwise, just serve the dir ourselves
-        // Route file service to output the .wasm and assets if this is a web build
-        let base_path = format!(
-            "/{}",
-            runner
-                .client()
-                .build
-                .base_path()
-                .unwrap_or_default()
-                .trim_matches('/')
-        );
-        if base_path == "/" {
-            router = router.fallback_service(build_serve_dir(runner));
-        } else {
-            router = router.nest_service(&base_path, build_serve_dir(runner));
-        }
-    }
-
-    // Setup middleware to intercept html requests if the build status is "Building"
-    router = router.layer(middleware::from_fn_with_state(
-        build_status,
-        build_status_middleware,
-    ));
-
-    #[derive(Deserialize, Debug)]
-    struct ConnectionQuery {
-        aslr_reference: Option<u64>,
-        build_id: Option<BuildId>,
-        pid: Option<u32>,
-    }
-
-    // Setup websocket endpoint - and pass in the extension layer immediately after
-    router = router.nest(
-        "/_dioxus",
-        Router::new()
-            .route(
-                "/",
-                get(
-                    |ws: WebSocketUpgrade, ext: Extension<UnboundedSender<ConnectedWsClient>>, query: Query<ConnectionQuery>| async move {
-                        tracing::debug!("New devtool websocket connection: {:?}", query);
-                        ws.on_upgrade(move |socket| async move { _ = ext.0.unbounded_send(ConnectedWsClient { socket, aslr_reference: query.aslr_reference, build_id: query.build_id, pid: query.pid }) })
-                    },
-                ),
-            )
-            .layer(Extension(hot_reload_sockets))
-            .route(
-                "/build_status",
-                get(
-                    |ws: WebSocketUpgrade, ext: Extension<UnboundedSender<ConnectedWsClient>>| async move {
-                        ws.on_upgrade(move |socket| async move { _ = ext.0.unbounded_send(ConnectedWsClient { socket, aslr_reference: None, build_id: None, pid: None }) })
-                    },
-                ),
-            )
-            .layer(Extension(build_status_sockets)),
-    );
-
-    // Setup cors
-    router = router.layer(
-        tower_http::cors::CorsLayer::new()
-            // allow `GET` and `POST` when accessing the resource
-            .allow_methods([Method::GET, Method::POST])
-            // allow requests from any origin
-            .allow_origin(Any)
-            .allow_headers(Any),
-    );
-
-    Ok(router)
-}
-
-fn build_serve_dir(runner: &AppServer) -> axum::routing::MethodRouter {
-    use tower::ServiceBuilder;
-
-    static CORS_UNSAFE: (HeaderValue, HeaderValue) = (
-        HeaderValue::from_static("unsafe-none"),
-        HeaderValue::from_static("unsafe-none"),
-    );
-
-    static CORS_REQUIRE: (HeaderValue, HeaderValue) = (
-        HeaderValue::from_static("require-corp"),
-        HeaderValue::from_static("same-origin"),
-    );
-
-    let (coep, coop) = match runner.cross_origin_policy {
-        true => CORS_REQUIRE.clone(),
-        false => CORS_UNSAFE.clone(),
-    };
-
-    let app = &runner.client;
-    let cfg = &runner.client.build.config;
-
-    let out_dir = app.build.root_dir();
-    let index_on_404: bool = cfg.web.watcher.index_on_404;
-
-    get_service(
-        ServiceBuilder::new()
-            .override_response_header(
-                HeaderName::from_static("cross-origin-embedder-policy"),
-                coep,
-            )
-            .override_response_header(HeaderName::from_static("cross-origin-opener-policy"), coop)
-            .and_then({
-                let out_dir = out_dir.clone();
-                move |response| async move { Ok(no_cache(index_on_404, &out_dir, response)) }
-            })
-            .service(ServeDir::new(&out_dir)),
-    )
-    .handle_error(|error: Infallible| async move {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Unhandled internal error: {error}"),
-        )
-    })
-}
-
-fn no_cache(
-    index_on_404: bool,
-    out_dir: &Path,
-    response: Response<ServeFileSystemResponseBody>,
-) -> Response<Body> {
-    // By default we just decompose into the response
-    let mut response = response.into_response();
-
-    // If there's a 404 and we're supposed to index on 404, upgrade that failed request to the index.html
-    // We might want to isnert a header here saying we *did* that but oh well
-    if response.status() == StatusCode::NOT_FOUND && index_on_404 {
-        let fallback = out_dir.join("index.html");
-        let contents = std::fs::read_to_string(fallback).unwrap_or_else(|_| {
-            String::from(
-                r#"
-            <!DOCTYPE html>
-            <html>
-                <head>
-                    <title>Err 404 - dx is not serving a web app</title>
-                </head>
-                <body>
-                <p>Err 404 - dioxus is not currently serving a web app</p>
-                </body>
-            </html>
-            "#,
-            )
-        });
-        let body = Body::from(contents);
-
-        response = Response::builder()
-            .status(StatusCode::OK)
-            .body(body)
-            .unwrap();
-    };
-
-    insert_no_cache_headers(response.headers_mut());
-
-    response
-}
-
-pub(crate) fn insert_no_cache_headers(headers: &mut HeaderMap) {
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
-    headers.insert(EXPIRES, HeaderValue::from_static("0"));
-}
-
-async fn get_rustls(web_config: &WebHttpsConfig) -> Result<(String, String)> {
-    // If we're not using mkcert, just use the cert/key paths given to use in the config
-    if !web_config.mkcert.unwrap_or(false) {
-        if let (Some(key), Some(cert)) = (web_config.key_path.clone(), web_config.cert_path.clone())
-        {
-            return Ok((cert, key));
-        } else {
-            bail!("https is enabled but cert or key path is missing");
-        }
-    }
-
-    const DEFAULT_KEY_PATH: &str = "ssl/key.pem";
-    const DEFAULT_CERT_PATH: &str = "ssl/cert.pem";
-
-    // Get paths to store certs, otherwise use ssl/item.pem
-    let key_path = web_config
-        .key_path
-        .clone()
-        .unwrap_or(DEFAULT_KEY_PATH.to_string());
-
-    let cert_path = web_config
-        .cert_path
-        .clone()
-        .unwrap_or(DEFAULT_CERT_PATH.to_string());
-
-    // Create ssl directory if using defaults
-    if key_path == DEFAULT_KEY_PATH && cert_path == DEFAULT_CERT_PATH {
-        _ = fs::create_dir("ssl");
-    }
-
-    let cmd = Command::new("mkcert")
-        .args([
-            "-install",
-            "-key-file",
-            &key_path,
-            "-cert-file",
-            &cert_path,
-            "localhost",
-            "::1",
-            "127.0.0.1",
-        ])
-        .spawn();
-
-    match cmd {
-        Err(e) => {
-            match e.kind() {
-                io::ErrorKind::NotFound => {
-                    tracing::error!(dx_src = ?TraceSrc::Dev, "`mkcert` is not installed. See https://github.com/FiloSottile/mkcert#installation for installation instructions.")
-                }
-                e => {
-                    tracing::error!(dx_src = ?TraceSrc::Dev, "An error occurred while generating mkcert certificates: {}", e.to_string())
-                }
+            let handshake: TcpHandshake = match serde_json::from_slice(&buf) {
+                Ok(h) => h,
+                Err(_) => return,
             };
-            bail!("failed to generate mkcert certificates");
-        }
-        Ok(mut cmd) => {
-            cmd.wait().await?;
-        }
+
+            tracing::debug!(
+                "New TCP devtools connection: aslr={:?} build_id={:?} pid={:?}",
+                handshake.aslr_reference,
+                handshake.build_id,
+                handshake.pid
+            );
+
+            let client = ConnectedClient {
+                reader,
+                writer,
+                build_id: handshake.build_id,
+                aslr_reference: handshake.aslr_reference,
+                pid: handshake.pid,
+            };
+
+            if handshake.aslr_reference.is_some() {
+                _ = hot_reload_tx.unbounded_send(client);
+            } else {
+                _ = build_status_tx.unbounded_send(client);
+            }
+        });
     }
-
-    Ok((cert_path, key_path))
-}
-
-/// Middleware that intercepts html requests if the status is "Building" and returns a loading page instead
-async fn build_status_middleware(
-    state: State<SharedStatus>,
-    request: Request,
-    next: Next,
-) -> axum::response::Response {
-    // If the request is for html, and the status is "Building", return the loading page instead of the contents of the response
-    let accepts = request.headers().get(hyper::header::ACCEPT);
-    let accepts_html = accepts
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.contains("text/html"));
-
-    if let Some(true) = accepts_html {
-        let status = state.get();
-        if status != Status::Ready {
-            let html = include_str!("../../assets/web/dev.loading.html");
-            return axum::response::Response::builder()
-                .status(StatusCode::OK)
-                // Load the html loader then keep loading forever
-                // We never close the stream so any headless testing framework (like playwright) will wait until the real build is done
-                .body(Body::from_stream(
-                    stream::once(async move { Ok::<_, std::convert::Infallible>(html) })
-                        .chain(stream::pending()),
-                ))
-                .unwrap();
-        }
-    }
-
-    next.run(request).await
 }
 
 #[derive(Debug, Clone)]
@@ -771,8 +474,8 @@ impl SharedStatus {
         self.0.read().unwrap().clone()
     }
 
-    async fn send_to(&self, socket: &mut WebSocket) -> Result<(), axum::Error> {
-        let msg = serde_json::to_string(&self.get()).unwrap();
-        socket.send(Message::Text(msg.into())).await
+    async fn send_to(&self, client: &mut ConnectedClient) -> Result<()> {
+        let bytes = serde_json::to_vec(&self.get())?;
+        client.send_bytes(&bytes).await
     }
 }

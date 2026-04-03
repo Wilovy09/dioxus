@@ -1,13 +1,10 @@
 use crate::{
     styles::{GLOW_STYLE, LINK_STYLE},
-    AppBuilder, BuildId, BuildMode, BuilderUpdate, BundleFormat, Result, ServeArgs,
-    TraceController,
+    AppBuilder, BuildId, BuildMode, BuilderUpdate, Result, ServeArgs, TraceController,
 };
 
 mod ansi_buffer;
 mod output;
-mod proxy;
-mod proxy_ws;
 mod runner;
 mod server;
 mod update;
@@ -70,7 +67,6 @@ pub(crate) async fn serve_all(args: ServeArgs, tracer: &TraceController) -> Resu
     builder.initialize();
 
     loop {
-        // Draw the state of the server to the screen
         screen.render(&builder, &devserver);
 
         // And then wait for any updates before redrawing
@@ -249,7 +245,7 @@ pub(crate) async fn serve_all(args: ServeArgs, tracer: &TraceController) -> Resu
             }
 
             ServeUpdate::OpenApp => match builder.use_hotpatch_engine {
-                true if !matches!(builder.client.build.bundle, BundleFormat::Web) => {
+                true => {
                     tracing::warn!(
                         "Opening a native app with hotpatching enabled requires a full rebuild..."
                     );
@@ -258,7 +254,7 @@ pub(crate) async fn serve_all(args: ServeArgs, tracer: &TraceController) -> Resu
                     devserver.start_build().await;
                 }
                 _ => {
-                    if let Err(err) = builder.open_all(&devserver, true).await {
+                    if let Err(err) = builder.open_all(&devserver).await {
                         tracing::error!(
                             "Failed to open app: {}",
                             crate::error::log_stacktrace(&err, 15)

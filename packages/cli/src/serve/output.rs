@@ -1,8 +1,8 @@
-use crate::Result;
 use crate::{
     serve::{ansi_buffer::ansi_string_to_line, ServeUpdate, WebServer},
-    BuildId, BuildStage, BuilderUpdate, BundleFormat, TraceContent, TraceMsg, TraceSrc,
+    BuildId, BuildStage, BuilderUpdate, TraceContent, TraceMsg, TraceSrc,
 };
+use crate::{BundleFormat, Result};
 use anyhow::{anyhow, bail, Context};
 use cargo_metadata::diagnostic::Diagnostic;
 use crossterm::{
@@ -376,28 +376,9 @@ impl Output {
         }
     }
 
-    /// Push a message from the websocket to the logs
-    pub fn push_ws_message(&mut self, bundle: BundleFormat, message: &axum::extract::ws::Message) {
-        use dioxus_devtools_types::ClientMsg;
-
-        // We can only handle text messages from the websocket...
-        let axum::extract::ws::Message::Text(text) = message else {
-            return;
-        };
-
-        // ...and then decode them into a ClientMsg
-        let res = serde_json::from_str::<ClientMsg>(text.as_str());
-
-        // Client logs being errors aren't fatal, but we should still report them them
-        let msg = match res {
-            Ok(msg) => msg,
-            Err(err) => {
-                tracing::error!(dx_src = ?TraceSrc::Dev, "Error parsing message from {}: {} -> {:?}", bundle, err, text.as_str());
-                return;
-            }
-        };
-
-        let ClientMsg::Log { level, messages } = msg else {
+    /// Push a message from the devtools client to the logs.
+    pub fn push_ws_message(&mut self, bundle: BundleFormat, message: &dioxus_devtools::ClientMsg) {
+        let dioxus_devtools::ClientMsg::Log { level, messages } = message else {
             return;
         };
 
@@ -699,12 +680,8 @@ impl Output {
     }
 
     fn render_stats(&self, frame: &mut Frame<'_>, area: Rect, state: RenderState) {
-        let [current_platform, app_features, serve_address]: [_; 3] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .areas(area);
+        let [current_platform, app_features]: [_; 2] =
+            Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
 
         let client = &state.runner.client();
         frame.render_widget(
@@ -721,35 +698,6 @@ impl Output {
         );
 
         self.render_feature_list(frame, app_features, state);
-
-        // todo(jon) should we write https ?
-        let address = match state.server.displayed_address() {
-            Some(address) => format!(
-                "http://{}{}",
-                address,
-                state
-                    .runner
-                    .client
-                    .build
-                    .base_path()
-                    .map(|f| format!("/{f}/"))
-                    .unwrap_or_default()
-            )
-            .blue(),
-            None => "no server address".dark_gray(),
-        };
-
-        frame.render_widget_ref(
-            Paragraph::new(Line::from(vec![
-                if client.build.bundle == BundleFormat::Web {
-                    "Serving at: ".gray()
-                } else {
-                    "Server at: ".gray()
-                },
-                address,
-            ])),
-            serve_address,
-        );
     }
 
     fn render_feature_list(&self, frame: &mut Frame<'_>, area: Rect, state: RenderState) {

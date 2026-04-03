@@ -1,5 +1,5 @@
 use crate::{BuildId, BuilderUpdate, BundleFormat, Error, TraceMsg};
-use axum::extract::ws::Message as WsMessage;
+use dioxus_devtools::ClientMsg;
 use std::path::PathBuf;
 
 /// One fat enum to rule them all....
@@ -14,7 +14,7 @@ pub(crate) enum ServeUpdate {
     },
     WsMessage {
         bundle: BundleFormat,
-        msg: WsMessage,
+        msg: ClientMsg,
     },
 
     /// An update regarding the state of the build and running app from an AppBuilder

@@ -1,4 +1,3 @@
-mod ios;
 mod linux;
 mod macos;
 mod tools;
@@ -137,16 +136,15 @@ impl<'a> BundleContext<'a> {
         // Sort so dependencies come first (e.g. .app before .dmg)
         package_types.sort_by_key(|ptype| match ptype {
             PackageType::MacOsBundle
-            | PackageType::IosApp
             | PackageType::WindowsMsi
             | PackageType::Nsis
             | PackageType::Deb
             | PackageType::Rpm
-            | PackageType::AppImage
-            | PackageType::Apk
-            | PackageType::Aab => 0,
-            PackageType::Ipa | PackageType::Dmg => 1,
+            | PackageType::AppImage => 0,
+            PackageType::Dmg => 1,
             PackageType::Updater => 2,
+            // iOS/Android types kept for compatibility but will not be built
+            _ => 0,
         });
 
         let mut bundles = Vec::<Bundle>::new();
@@ -159,8 +157,6 @@ impl<'a> BundleContext<'a> {
 
             let bundle_paths = match package_type {
                 PackageType::MacOsBundle => self.bundle_macos_app().await?,
-                PackageType::IosApp => self.bundle_ios_app().await?,
-                PackageType::Ipa => self.bundle_ios_ipa(&bundles).await?.ipa,
                 PackageType::Dmg => {
                     let bundled = self.bundle_macos_dmg(&bundles).await?;
                     if !bundled.app.is_empty() {
@@ -177,7 +173,10 @@ impl<'a> BundleContext<'a> {
                 PackageType::WindowsMsi => self.bundle_windows_msi().await?,
                 PackageType::Nsis => self.bundle_windows_nsis().await?,
                 PackageType::Updater => self.bundle_updater(&bundles).await?,
-                PackageType::Apk | PackageType::Aab => self.bundle_android(*package_type).await?,
+                _ => {
+                    tracing::warn!("Bundle type {:?} is not supported in this build", package_type);
+                    vec![]
+                }
             };
 
             bundles.push(Bundle {

@@ -7,24 +7,19 @@
 mod build;
 mod bundler;
 mod cargo_toml;
-mod check;
 mod cli;
 mod config;
 mod devcfg;
 mod dx_build_info;
 mod error;
-mod esbuild;
 mod fastfs;
 mod logging;
 mod opt;
 mod platform;
+
 mod rustcwrapper;
 mod serve;
 mod settings;
-mod tailwind;
-mod test_harnesses;
-mod wasm_bindgen;
-mod wasm_opt;
 mod workspace;
 
 use std::process::ExitCode;
@@ -39,8 +34,6 @@ pub(crate) use logging::*;
 pub(crate) use platform::*;
 pub(crate) use rustcwrapper::*;
 pub(crate) use settings::*;
-pub(crate) use tailwind::*;
-pub(crate) use wasm_bindgen::*;
 pub(crate) use workspace::*;
 
 #[tokio::main]
@@ -60,21 +53,9 @@ async fn main() -> ExitCode {
         Box::pin(async move {
             match args {
                 Commands::Serve(opts) => opts.serve(&tracer).await,
-                Commands::Translate(opts) => opts.translate(),
-                Commands::New(opts) => opts.create().await,
-                Commands::Init(opts) => opts.init().await,
-                Commands::Config(opts) => opts.config().await,
-                Commands::Autoformat(opts) => opts.autoformat().await,
-                Commands::Check(opts) => opts.check().await,
                 Commands::Build(opts) => opts.build().await,
-                Commands::Bundle(opts) => opts.bundle().await,
                 Commands::Run(opts) => opts.run().await,
-                Commands::SelfUpdate(opts) => opts.self_update().await,
-                Commands::Tools(BuildTools::BuildAssets(opts)) => opts.run().await,
                 Commands::Tools(BuildTools::HotpatchTip(opts)) => opts.run().await,
-                Commands::Doctor(opts) => opts.doctor().await,
-                Commands::Print(opts) => opts.print().await,
-                Commands::Components(opts) => opts.run().await,
             }
         })
     });

@@ -2,7 +2,7 @@ use dioxus_dx_wire_format::StructuredBuildArtifacts;
 
 use crate::{
     cli::*, Anonymized, AppBuilder, BuildArtifacts, BuildId, BuildMode, BuildRequest, BundleFormat,
-    Platform, TargetArgs, Workspace,
+    TargetArgs, Workspace,
 };
 
 /// Build the Rust Dioxus app and all of its assets.
@@ -122,21 +122,17 @@ impl CommandWithPlatformOverrides<BuildArgs> {
                     server_args.build_arguments.bundle = server_args
                         .build_arguments
                         .bundle
-                        .or(Some(BundleFormat::Server));
+                        .or(Some(BundleFormat::host()));
 
                     server = Some(
                         BuildRequest::new(&server_args.build_arguments, workspace.clone()).await?,
                     );
                 }
-                None if client_args.platform == Platform::Server => {
-                    // If the user requests a server build with `--server`, then we don't need to build a separate server binary.
-                    // There's no client to use, so even though fullstack is true, we only build the server.
-                }
                 None => {
                     let mut args = self.shared.build_arguments.clone();
-                    args.platform = crate::Platform::Server;
-                    args.renderer = Some(crate::Renderer::Server);
-                    args.bundle = Some(crate::BundleFormat::Server);
+                    args.platform = crate::Platform::host();
+                    args.renderer = Some(crate::Renderer::Native);
+                    args.bundle = Some(crate::BundleFormat::host());
                     args.target = Some(target_lexicon::Triple::host());
                     server = Some(BuildRequest::new(&args, workspace.clone()).await?);
                 }
@@ -150,7 +146,6 @@ impl CommandWithPlatformOverrides<BuildArgs> {
         tracing::info!("Building project...");
 
         let force_sequential = self.shared.force_sequential_build();
-        let ssg = self.shared.ssg;
         let mode = match self.shared.fat_binary {
             true => BuildMode::Fat,
             false => BuildMode::Base { run: false },
@@ -158,7 +153,7 @@ impl CommandWithPlatformOverrides<BuildArgs> {
         let targets = self.into_targets().await?;
 
         let build_client = Self::build_client_inner(&targets.client, mode.clone());
-        let build_server = Self::build_server_inner(&targets.server, mode.clone(), ssg);
+        let build_server = Self::build_server_inner(&targets.server, mode.clone());
 
         let (client, server) = match force_sequential {
             true => (build_client.await, build_server.await),
@@ -186,7 +181,6 @@ impl CommandWithPlatformOverrides<BuildArgs> {
     pub(crate) async fn build_server_inner(
         request: &Option<BuildRequest>,
         mode: BuildMode,
-        ssg: bool,
     ) -> Result<Option<BuildArtifacts>> {
         let Some(server) = request.as_ref() else {
             return Ok(None);
@@ -196,12 +190,7 @@ impl CommandWithPlatformOverrides<BuildArgs> {
         let mut server_build = AppBuilder::started(server, mode, BuildId::SECONDARY)?;
         let server_artifacts = server_build.finish_build().await?;
 
-        // Run SSG and cache static routes
-        if ssg {
-            crate::pre_render_static_routes(None, &mut server_build, None).await?;
-        }
-
-        tracing::info!(path = ?server.root_dir(), "Server build completed successfully! 🚀");
+        tracing::info!(path = ?server.root_dir(), "Server build completed successfully!");
 
         Ok(Some(server_artifacts))
     }

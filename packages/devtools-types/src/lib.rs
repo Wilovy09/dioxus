@@ -1,4 +1,3 @@
-use dioxus_core::internal::HotReloadTemplateWithLocation;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use subsecond_types::JumpTable;
@@ -41,7 +40,6 @@ pub enum ClientMsg {
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
 pub struct HotReloadMsg {
-    pub templates: Vec<HotReloadTemplateWithLocation>,
     pub assets: Vec<PathBuf>,
     pub ms_elapsed: u64,
     pub jump_table: Option<JumpTable>,
@@ -51,6 +49,6 @@ pub struct HotReloadMsg {
 
 impl HotReloadMsg {
     pub fn is_empty(&self) -> bool {
-        self.templates.is_empty() && self.assets.is_empty() && self.jump_table.is_none()
+        self.assets.is_empty() && self.jump_table.is_none()
     }
 }

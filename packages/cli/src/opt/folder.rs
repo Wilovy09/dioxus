@@ -44,7 +44,6 @@ fn process_file_minimal(
         &manganis_core::AssetOptions::builder().into_asset_options(),
         input_path,
         output_path,
-        true,
         esbuild_path,
     )?;
     Ok(())

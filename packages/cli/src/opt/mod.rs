@@ -3,13 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-mod css;
 mod file;
 mod folder;
 mod hash;
-mod image;
-mod js;
-mod json;
 
 pub(crate) use file::process_file_to;
 pub(crate) use hash::add_hash_to_asset;

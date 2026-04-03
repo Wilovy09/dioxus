@@ -6,11 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::opt::{
-    css::hash_scss,
-    file::{resolve_asset_options, ResolvedAssetType},
-    js::hash_js,
-};
+use crate::opt::file::{resolve_asset_options, ResolvedAssetType};
 use manganis::{AssetOptions, BundledAsset};
 
 /// The opaque hash type manganis uses to identify assets. Each time an asset or asset options change, this hash will
@@ -50,7 +46,7 @@ fn hash_file(options: &AssetOptions, source: &Path) -> anyhow::Result<AssetHash>
 
     // Hash the version of the CLI
     hash.write(crate::dx_build_info::PKG_VERSION.as_bytes());
-    hash_file_with_options(options, source, &mut hash, false)?;
+    hash_file_with_options(options, source, &mut hash)?;
 
     let hash = hash.finish();
     Ok(AssetHash::new(hash))
@@ -61,27 +57,12 @@ pub(crate) fn hash_file_with_options(
     options: &AssetOptions,
     source: &Path,
     hasher: &mut impl Hasher,
-    in_folder: bool,
 ) -> anyhow::Result<()> {
     let resolved_options = resolve_asset_options(source, options.variant());
 
     match &resolved_options {
-        // Scss and JS can import files during the bundling process. We need to hash
-        // both the files themselves and any imports they have
-        ResolvedAssetType::Scss(options) => {
-            hash_scss(options, source, hasher)?;
-        }
-
-        ResolvedAssetType::Js(options) => {
-            hash_js(options, source, hasher, !in_folder)?;
-        }
-
         // Otherwise, we can just hash the file contents
-        ResolvedAssetType::CssModule(_)
-        | ResolvedAssetType::Css(_)
-        | ResolvedAssetType::Image(_)
-        | ResolvedAssetType::Json
-        | ResolvedAssetType::File => {
+        ResolvedAssetType::File => {
             hash_file_contents(source, hasher)?;
         }
 
@@ -100,7 +81,6 @@ pub(crate) fn hash_file_with_options(
                         .into_asset_options(),
                     &path,
                     hasher,
-                    true,
                 )?;
             }
         }

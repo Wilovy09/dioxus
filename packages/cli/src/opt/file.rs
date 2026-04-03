@@ -1,14 +1,9 @@
 use anyhow::Context;
-use manganis::{AssetOptions, CssModuleAssetOptions, FolderAssetOptions};
-use manganis_core::{AssetVariant, CssAssetOptions, ImageAssetOptions, JsAssetOptions};
+use manganis::{AssetOptions, FolderAssetOptions};
+use manganis_core::AssetVariant;
 use std::path::Path;
 
-use crate::opt::css::{process_css_module, process_scss};
-
-use super::{
-    css::process_css, folder::process_folder, image::process_image, js::process_js,
-    json::process_json,
-};
+use super::folder::process_folder;
 
 /// Process a specific file asset with the given options reading from the source and writing to the output path
 pub(crate) fn process_file_to(
@@ -17,7 +12,7 @@ pub(crate) fn process_file_to(
     output_path: &Path,
     esbuild_path: Option<&Path>,
 ) -> anyhow::Result<()> {
-    process_file_to_with_options(options, source, output_path, false, esbuild_path)
+    process_file_to_with_options(options, source, output_path, esbuild_path)
 }
 
 /// Process a specific file asset with additional options
@@ -25,7 +20,6 @@ pub(crate) fn process_file_to_with_options(
     options: &AssetOptions,
     source: &Path,
     output_path: &Path,
-    in_folder: bool,
     esbuild_path: Option<&Path>,
 ) -> anyhow::Result<()> {
     // If the file already exists and this is a hashed asset, then we must have a file
@@ -53,24 +47,6 @@ pub(crate) fn process_file_to_with_options(
     let resolved_options = resolve_asset_options(source, options.variant());
 
     match &resolved_options {
-        ResolvedAssetType::Css(options) => {
-            process_css(options, source, &temp_path)?;
-        }
-        ResolvedAssetType::CssModule(options) => {
-            process_css_module(options, source, &temp_path)?;
-        }
-        ResolvedAssetType::Scss(options) => {
-            process_scss(options, source, &temp_path)?;
-        }
-        ResolvedAssetType::Js(options) => {
-            process_js(options, source, &temp_path, !in_folder, esbuild_path)?;
-        }
-        ResolvedAssetType::Image(options) => {
-            process_image(options, source, &temp_path)?;
-        }
-        ResolvedAssetType::Json => {
-            process_json(source, &temp_path)?;
-        }
         ResolvedAssetType::Folder(_) => {
             process_folder(source, &temp_path, esbuild_path)?;
         }
@@ -106,18 +82,6 @@ pub(crate) fn process_file_to_with_options(
 }
 
 pub(crate) enum ResolvedAssetType {
-    /// An image asset
-    Image(ImageAssetOptions),
-    /// A css asset
-    Css(CssAssetOptions),
-    /// A css module asset
-    CssModule(CssModuleAssetOptions),
-    /// A SCSS asset
-    Scss(CssAssetOptions),
-    /// A javascript asset
-    Js(JsAssetOptions),
-    /// A json asset
-    Json,
     /// A folder asset
     Folder(FolderAssetOptions),
     /// A generic file
@@ -126,10 +90,6 @@ pub(crate) enum ResolvedAssetType {
 
 pub(crate) fn resolve_asset_options(source: &Path, options: &AssetVariant) -> ResolvedAssetType {
     match options {
-        AssetVariant::Image(image) => ResolvedAssetType::Image(*image),
-        AssetVariant::Css(css) => ResolvedAssetType::Css(*css),
-        AssetVariant::CssModule(css) => ResolvedAssetType::CssModule(*css),
-        AssetVariant::Js(js) => ResolvedAssetType::Js(*js),
         AssetVariant::Folder(folder) => ResolvedAssetType::Folder(*folder),
         AssetVariant::Unknown => resolve_unknown_asset_options(source),
         _ => {
@@ -141,13 +101,6 @@ pub(crate) fn resolve_asset_options(source: &Path, options: &AssetVariant) -> Re
 
 fn resolve_unknown_asset_options(source: &Path) -> ResolvedAssetType {
     match source.extension().map(|e| e.to_string_lossy()).as_deref() {
-        Some("scss" | "sass") => ResolvedAssetType::Scss(CssAssetOptions::default()),
-        Some("css") => ResolvedAssetType::Css(CssAssetOptions::default()),
-        Some("js") => ResolvedAssetType::Js(JsAssetOptions::default()),
-        Some("json") => ResolvedAssetType::Json,
-        Some("jpg" | "jpeg" | "png" | "webp" | "avif") => {
-            ResolvedAssetType::Image(ImageAssetOptions::default())
-        }
         _ if source.is_dir() => ResolvedAssetType::Folder(FolderAssetOptions::default()),
         _ => ResolvedAssetType::File,
     }

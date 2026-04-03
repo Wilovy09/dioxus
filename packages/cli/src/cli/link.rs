@@ -43,7 +43,6 @@ pub struct LinkAction {
 pub enum LinkerFlavor {
     Gnu,
     Darwin,
-    WasmLld,
     Msvc,
     Unsupported, // a catch-all for unsupported linkers, usually the stripped-down unix ones
 }

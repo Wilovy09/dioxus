@@ -77,7 +77,6 @@ impl From<crate::BundleFormat> for BundlePlatform {
             crate::BundleFormat::MacOS => BundlePlatform::MacOS,
             crate::BundleFormat::Windows => BundlePlatform::Windows,
             crate::BundleFormat::Linux => BundlePlatform::Linux,
-            crate::BundleFormat::Web | crate::BundleFormat::Server => BundlePlatform::Web,
         }
     }
 }
